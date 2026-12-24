@@ -140,15 +140,30 @@ function makeServer({ lang, state, posts, onSkillPost, onSkillCheckJs }) {
   };
 }
 
-async function openSkillsPage(browser, { lang, width, height = 960, sort, serverOpts }) {
+async function openSkillsPage(browser, { lang, width, height = 960, sort, trackFetch = false, serverOpts }) {
   const ctx = await browser.newContext({ viewport: { width, height }, reducedMotion: "reduce" });
-  await ctx.addInitScript((s) => {
+  await ctx.addInitScript(({ s, track }) => {
     try {
       localStorage.setItem("magpie.libTab", "skills");
       localStorage.setItem("magpie.skillPart", "library");
       if (s) localStorage.setItem("magpie.sort.libSkills", s);
     } catch {}
-  }, sort || "");
+    if (track) {
+      const orig = window.fetch.bind(window);
+      window.__batchUpdateFetches = [];
+      window.fetch = function (input, init) {
+        const url = typeof input === "string" ? input : input?.url || "";
+        if (/api\/library\/skills\/update-(?:some|all)(?:$|\?)/.test(url)) {
+          window.__batchUpdateFetches.push({
+            url,
+            method: init?.method || (typeof input !== "string" && input?.method) || "GET",
+            body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+          });
+        }
+        return orig(input, init);
+      };
+    }
+  }, { s: sort || "", track: trackFetch });
   const page = await ctx.newPage();
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
@@ -297,7 +312,7 @@ for (const engine of ENGINES) {
               posts,
               onSkillPost: ({ what }) => {
                 if (what === "update-some") {
-                  const edited = ["fav-a", "beta-1", "o1-0", "o2-0"];
+                  const edited = ["fav-a", "beta-1", "o1-0", "o2-0", "gone-sk"];
                   return {
                     result: {
                       updated: ["plain-1"],
@@ -325,7 +340,7 @@ for (const engine of ENGINES) {
           const batch = page.locator("#modal .lib-update-batch");
           await batch.waitFor();
           assert.equal(posts.length, 1);
-          assert.equal(posts[0].what, "update-some");
+          assert.deepEqual(posts[0], { what: "update-some", body: { names: ["fav-a", "plain-1"] } });
 
           assert.equal((await batch.locator(".ehead b").textContent()).trim(), w("{n} skills changed here", { n: 4 }));
           const leadText = (await batch.locator(".lib-confirm").textContent()).trim();
@@ -585,11 +600,77 @@ for (const engine of ENGINES) {
       assert.deepEqual(errors, []);
     });
 
+    // B4: Independent verification of isGone(s) filtering in both toolbar
+    // updatesInBatch (when check.status === "update") and Round 1 conflict list.
+    await t.test("gone skills with update status are excluded from toolbar Update {n} and Round 1 conflicts", async () => {
+      const posts = [];
+      const state = {
+        skills: [
+          ghSkill("plain-ok", "acme/gone", "skills", { check: { status: "update", commit: "c2" } }),
+          ghSkill("ed-ok", "acme/gone", "skills", { edited: true, check: { status: "update", commit: "c2" } }),
+          ghSkill("gone-upd", "acme/gone", "skills", { gone: true, check: { status: "update", commit: "c2" } }),
+          ghSkill("gone-ed-upd", "acme/gone", "skills", { edited: true, gone: true, check: { status: "update", commit: "c2" } }),
+        ],
+      };
+      const { ctx, page, errors, dialogs } = await openSkillsPage(browser, {
+        lang: "en",
+        width: 860,
+        serverOpts: {
+          state,
+          posts,
+          onSkillPost: ({ what }) => {
+            if (what === "update-some") {
+              const edited = ["ed-ok", "gone-upd", "gone-ed-upd"];
+              return {
+                result: {
+                  updated: ["plain-ok"],
+                  edited,
+                  unupdated: edited.map((n) => ({ what: `skill:${n}`, error: "locally changed" })),
+                  changed: ["claude"],
+                },
+              };
+            }
+            return { result: {} };
+          },
+        },
+      });
+      t.after(() => ctx.close());
+
+      const updBtn = page.locator("#view-library .lib-skillshead button.action.lib-updall:not(.lib-select):not(.lib-barmore):not(.lib-cleanup)");
+      assert.equal(await updBtn.count(), 1);
+      assert.equal((await updBtn.textContent()).trim(), "Update 2", "gone skills with update status must be excluded from Update {n}");
+      assert.equal((await page.locator("#view-library .lib-skillshead button.lib-cleanup").textContent()).trim(), "Clean up 2");
+
+      await press(page, updBtn);
+      const batch = page.locator("#modal .lib-update-batch");
+      await batch.waitFor();
+      assert.deepEqual(posts, [{ what: "update-some", body: { names: ["plain-ok", "ed-ok"] } }]);
+      assert.equal((await batch.locator(".ehead b").textContent()).trim(), "1 skill changed here");
+      assert.equal((await batch.locator(".lib-batch-count").textContent()).trim(), "Selected 0 / 1");
+      assert.equal(await batch.locator("label.lib-batch-row", { has: page.locator(".name", { hasText: /^ed-ok$/ }) }).count(), 1);
+      assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-upd" }).count(), 0);
+      assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-ed-upd" }).count(), 0);
+
+      await press(page, batch.locator(".lib-batch-skip"));
+      await batch.waitFor({ state: "detached" });
+      await page.locator("#modal").waitFor({ state: "hidden" });
+      assert.equal(await page.locator("#modal").isHidden(), true);
+      await page.waitForFunction(
+        () => {
+          const s = document.querySelector("#status")?.textContent || "";
+          return s.includes("Kept 1 changed locally") && s.includes("1 up to date");
+        },
+      );
+      assert.deepEqual(dialogs, []);
+      assert.deepEqual(errors, []);
+    });
+
     // C: Hierarchy (A→Z main list), search across all fields, auto-expand,
     // tri-state checkboxes, collapsed group/sub-part visibility semantics,
     // Select all / Invert / Clear, Enter no-submit, double Esc, backdrop close.
     await t.test("hierarchy, search, tri-state, collapsed visibility, Enter/Esc/backdrop", async () => {
       const posts = [];
+      let r1Call = 0;
       const state = {
         skillGroups: [{ name: "My Pack", skills: ["pack-one", "pack-two"] }],
         skills: [
@@ -624,12 +705,16 @@ for (const engine of ENGINES) {
         serverOpts: {
           state,
           posts,
-          onSkillPost: () => ({
-            result: {
-              edited: state.skills.map((s) => s.name),
-              unupdated: state.skills.map((s) => ({ what: `skill:${s.name}`, error: "locally changed" })),
-            },
-          }),
+          onSkillPost: () => {
+            r1Call++;
+            return {
+              result: {
+                ...(r1Call === 2 ? { updated: ["clean-b1", "clean-b2"] } : {}),
+                edited: state.skills.map((s) => s.name),
+                unupdated: state.skills.map((s) => ({ what: `skill:${s.name}`, error: "locally changed" })),
+              },
+            };
+          },
         },
       });
       t.after(() => ctx.close());
@@ -760,9 +845,75 @@ for (const engine of ENGINES) {
       await btnInvert.click(); // unchecks r1-2 -> selected 2 (pack-one, r1-0)
       assert.equal((await count.textContent()).trim(), `Showing 1 / ${total} · Selected 2`);
 
+      // Collapse matched group & sub-part while a multi-group search is active:
+      // - rendered rows and selection controls follow expanded visible rows only;
+      // - Showing {matchedCount} / {total} and header gcount badges keep search-matched counts.
+      await search.fill("skill"); // matches My Pack (2) + org/repo1 (5) + org/repo2 (4) = 11 (excludes solo-a)
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 11);
+      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 2`);
+      assert.equal((await groupHead("My Pack").locator(".lib-batch-gcount").textContent()).trim(), "2 / 2");
+      assert.equal((await groupHead("org").locator(".lib-batch-gcount").textContent()).trim(), "9 / 9");
+      assert.equal((await subHead("org/repo1").locator(".lib-batch-gcount").textContent()).trim(), "5 / 5");
+      assert.equal((await subHead("org/repo2").locator(".lib-batch-gcount").textContent()).trim(), "4 / 4");
+
+      // Collapse matched sub-part org/repo1 (contains checked r1-0)
+      await subHead("org/repo1").locator(".lib-batch-fold").click();
+      assert.equal(await subHead("org/repo1").locator(".lib-batch-fold").getAttribute("aria-expanded"), "false");
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 6);
+      await assertHeadTri(subHead("org/repo1"), { checked: false, indeterminate: false, disabled: true });
+      await assertHeadTri(groupHead("org"), { checked: false, indeterminate: false, disabled: false });
+      assert.equal((await subHead("org/repo1").locator(".lib-batch-gcount").textContent()).trim(), "5 / 5");
+      assert.equal((await groupHead("org").locator(".lib-batch-gcount").textContent()).trim(), "9 / 9");
+      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 2`);
+
+      // Collapse matched group My Pack (contains checked pack-one)
+      await groupHead("My Pack").locator(".lib-batch-fold").click();
+      assert.equal(await groupHead("My Pack").locator(".lib-batch-fold").getAttribute("aria-expanded"), "false");
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 4);
+      await assertHeadTri(groupHead("My Pack"), { checked: false, indeterminate: false, disabled: true });
+      assert.equal((await groupHead("My Pack").locator(".lib-batch-gcount").textContent()).trim(), "2 / 2");
+      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 2`);
+
+      // Select all / Invert while filtered & partially collapsed touch only expanded org/repo2 (4 rows)
+      await btnAll.click();
+      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 6`);
+      assert.equal(await btnAll.isDisabled(), true);
+      await assertHeadTri(subHead("org/repo2"), { checked: true, indeterminate: false, disabled: false });
+      await assertHeadTri(groupHead("org"), { checked: true, indeterminate: false, disabled: false });
+      await assertHeadTri(subHead("org/repo1"), { checked: false, indeterminate: false, disabled: true });
+      await assertHeadTri(groupHead("My Pack"), { checked: false, indeterminate: false, disabled: true });
+
+      await btnInvert.click();
+      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 2`);
+      await assertHeadTri(subHead("org/repo2"), { checked: false, indeterminate: false, disabled: false });
+      await assertHeadTri(groupHead("org"), { checked: false, indeterminate: false, disabled: false });
+
+      // Collapse remaining matched group org -> 0 rendered rows, Select all & Invert disabled, matched counts kept
+      await groupHead("org").locator(".lib-batch-fold").click();
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 0);
+      await assertHeadTri(groupHead("org"), { checked: false, indeterminate: false, disabled: true });
+      assert.equal(await btnAll.isDisabled(), true);
+      assert.equal(await btnInvert.isDisabled(), true);
+      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 2`);
+      assert.equal((await groupHead("org").locator(".lib-batch-gcount").textContent()).trim(), "9 / 9");
+      assert.equal((await groupHead("My Pack").locator(".lib-batch-gcount").textContent()).trim(), "2 / 2");
+
+      // Re-expand restores rendered rows, checked state, and tri-state headers
+      await groupHead("My Pack").locator(".lib-batch-fold").click();
+      await groupHead("org").locator(".lib-batch-fold").click();
+      await subHead("org/repo1").locator(".lib-batch-fold").click();
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 11);
+      await assertRowState(rowOf("pack-one"), { checked: true, disabled: false });
+      await assertRowState(rowOf("pack-two"), { checked: false, disabled: false });
+      await assertRowState(rowOf("r1-0"), { checked: true, disabled: false });
+      await assertRowState(rowOf("r1-1"), { checked: false, disabled: false });
+      await assertHeadTri(groupHead("My Pack"), { checked: false, indeterminate: true, disabled: false });
+      await assertHeadTri(subHead("org/repo1"), { checked: false, indeterminate: true, disabled: false });
+      await assertHeadTri(groupHead("org"), { checked: false, indeterminate: true, disabled: false });
+
       // Clear clears EVERYTHING including hidden items
       await btnClear.click();
-      assert.equal((await count.textContent()).trim(), `Showing 1 / ${total} · Selected 0`);
+      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 0`);
       assert.equal(await btnClear.isDisabled(), true);
       assert.equal(await btnApply.isDisabled(), true);
 
@@ -775,19 +926,35 @@ for (const engine of ENGINES) {
 
       await page.keyboard.press("Escape");
       await batch.waitFor({ state: "detached" });
+      await page.locator("#modal").waitFor({ state: "hidden" });
+      assert.equal(await page.locator("#modal").isHidden(), true, "second Esc hides #modal without discard dialog");
       assert.equal(posts.length, 1, "second Esc closes without submitting");
       await page.waitForFunction(
         (n) => document.querySelector("#status")?.textContent.includes(`Kept ${n} changed locally`),
         total,
       );
+      assert(!(await page.locator("#status").textContent()).includes("2 up to date"));
 
-      // Backdrop click closes cleanly without discard dialog
+      // Backdrop click closes cleanly without discard dialog and prints THIS Round 1 summary
       await press(page, updBtn);
       await batch.waitFor();
+      assert.equal(posts.length, 2);
+      assert((await batch.locator(".lib-confirm").textContent()).includes("2 up to date"));
       await rowOf("solo-a").locator(".lib-batch-cb").check();
       await backdropClick(page);
       await batch.waitFor({ state: "detached" });
+      await page.locator("#modal").waitFor({ state: "hidden" });
+      assert.equal(await page.locator("#modal").isHidden(), true, "backdrop click hides #modal without discard dialog");
+      assert.equal(await page.locator("#modal .dialog > *").count(), 0, "no in-app dialog left open");
       assert.equal(posts.length, 2, "backdrop click closes without submitting");
+      await page.waitForFunction(
+        (n) => {
+          const s = document.querySelector("#status")?.textContent || "";
+          return s.includes(`Kept ${n} changed locally`) && s.includes("2 up to date");
+        },
+        total,
+      );
+      assert.match((await page.locator("#status").getAttribute("class")) || "", /\bwarn\b/);
       assert.deepEqual(dialogs, []);
       assert.deepEqual(errors, []);
     });
@@ -827,23 +994,28 @@ for (const engine of ENGINES) {
             if (what === "update-some" && body.replace) {
               if (round2Gate) await round2Gate.promise;
               if (mode === "reject") return { status: 500, error: "disk full" };
+              const reqNames = new Set(Array.isArray(body.names) ? body.names : []);
               if (mode === "partial") {
+                const pick = (n) => reqNames.has(n);
                 return {
                   result: {
-                    updated: ["cf-ok"],
-                    gone: ["cf-gone"],
-                    unupdated: [{ what: "skill:cf-fail", error: "network boom" }],
-                    warned: [held("cf-warn", "w1")],
+                    updated: ["cf-ok"].filter(pick),
+                    gone: ["cf-gone"].filter(pick),
+                    unupdated: pick("cf-fail") ? [{ what: "skill:cf-fail", error: "network boom" }] : [],
+                    warned: pick("cf-warn") ? [held("cf-warn", "w1")] : [],
                     changed: ["claude"],
                   },
                 };
               }
-              const s = state.skills.find((x) => x.name === "cf-1");
-              if (s) {
-                s.edited = false;
-                s.check = { status: "current", commit: "c2" };
+              const updated = [];
+              for (const s of state.skills) {
+                if (reqNames.has(s.name)) {
+                  s.edited = false;
+                  s.check = { status: "current", commit: "c2" };
+                  updated.push(s.name);
+                }
               }
-              return { result: { updated: ["cf-1"], changed: ["claude"] } };
+              return { result: { updated, changed: ["claude"] } };
             }
             return { result: {} };
           },
@@ -893,6 +1065,7 @@ for (const engine of ENGINES) {
       mode = "success";
       await press(page, batch.locator(".lib-batch-apply"));
       await batch.waitFor({ state: "detached" });
+      assert.deepEqual(posts[1], { what: "update-some", body: { names: ["cf-1"], replace: true } });
       assert.deepEqual(posts[2], { what: "update-some", body: { names: ["cf-1"], replace: true } });
       await page.waitForFunction(
         () => document.querySelector("#status")?.textContent.includes("1 replaced from upstream (backup kept)"),
@@ -901,9 +1074,15 @@ for (const engine of ENGINES) {
       assert(okSummary.includes("Kept 1 changed locally"), okSummary);
       assert(okSummary.includes("1 up to date"), okSummary);
       assert.match((await page.locator("#status").getAttribute("class")) || "", /\bwarn\b/);
-      // Main list refreshed: cf-1 no longer carries Changed here tag
-      const cf1Row = page.locator("#view-library .lib-skill", { has: page.locator(".name", { hasText: /^cf-1/ }) });
-      assert.equal(await cf1Row.locator(".lib-tag.lib-edited").count(), 0);
+      // Main list refreshed: cf-1 row is still present & visible and no longer carries Changed here tag
+      const cf1Row = page.locator("#view-library .lib-skill", { has: page.locator(".name > .nm", { hasText: /^cf-1$/ }) });
+      await cf1Row.waitFor({ state: "visible" });
+      assert.equal(await cf1Row.count(), 1, "cf-1 row must still exist after refresh");
+      assert.equal(await cf1Row.isVisible(), true, "cf-1 row must remain visible after refresh");
+      assert.equal(await cf1Row.locator(".lib-tag.lib-edited").count(), 0, "cf-1 no longer carries Changed here");
+      const cfKeepRow = page.locator("#view-library .lib-skill", { has: page.locator(".name > .nm", { hasText: /^cf-keep$/ }) });
+      await cfKeepRow.waitFor({ state: "visible" });
+      assert.equal(await cfKeepRow.locator(".lib-tag.lib-edited").count(), 1, "unchecked cf-keep still carries Changed here");
 
       // 2) Partial failure: gone + unupdated + warned + kept + up to date + replaced
       state.skills = [
@@ -924,6 +1103,15 @@ for (const engine of ENGINES) {
       }
       await press(page, batch.locator(".lib-batch-apply"));
       await batch.waitFor({ state: "detached" });
+
+      assert.equal(posts.length, 5);
+      assert.equal(posts[3].what, "update-some");
+      assert.equal(posts[3].body.replace, undefined);
+      assert.equal(posts[4].what, "update-some");
+      assert.equal(posts[4].body.replace, true);
+      assert.deepEqual([...posts[4].body.names].sort(), ["cf-fail", "cf-gone", "cf-ok", "cf-warn"]);
+      assert.equal(posts[4].body.names.includes("cf-keep"), false, "unchecked cf-keep must be excluded");
+      assert.equal(posts[4].body.names.includes("plain-1"), false, "already-updated plain-1 must be excluded");
 
       await page.waitForFunction(
         () => document.querySelector("#status")?.textContent.includes("network boom"),
@@ -1015,6 +1203,7 @@ for (const engine of ENGINES) {
       const { ctx, page, errors, dialogs } = await openSkillsPage(browser, {
         lang: "en",
         width: 860,
+        trackFetch: true,
         serverOpts: {
           state,
           posts,
@@ -1046,12 +1235,15 @@ for (const engine of ENGINES) {
       assert.match((await g2Btn.getAttribute("class")) || "", /\bbusy\b/);
 
       // Attempt forced clicks / synthetic DOM clicks on other update buttons while Round 1 is in flight
-      await page.evaluate((sel) => {
+      // and verify synchronously in the browser that no additional fetch was initiated
+      const clickCounts = await page.evaluate((sel) => {
+        const before = window.__batchUpdateFetches.length;
         for (const b of document.querySelectorAll(`${sel}, #view-library .lib-grouphead button.action.lib-updall`)) {
           b.dispatchEvent(new MouseEvent("click", { bubbles: true }));
         }
+        return { before, after: window.__batchUpdateFetches.length };
       }, BAR_UPD_SEL);
-      assert.equal(posts.length, 1, "concurrent Round 1 click must not fire second request");
+      assert.deepEqual(clickCounts, { before: 1, after: 1 }, "concurrent Round 1 click must not initiate a second fetch");
 
       // Open another modal while Round 1 is still in flight; Round 1 completing must not overwrite it
       const s1aRow = page.locator("#view-library .lib-skill", { has: page.locator(".name", { hasText: /^s1-a/ }) });
@@ -1063,6 +1255,8 @@ for (const engine of ENGINES) {
       await page.waitForFunction(
         () => document.querySelector("#status")?.textContent.includes("Kept 1 changed locally"),
       );
+      assert.equal(await page.evaluate(() => window.__batchUpdateFetches.length), 1, "browser fetch count stays 1 after Round 1 settles");
+      assert.equal(posts.length, 1, "route post count stays 1 after Round 1 settles");
       assert.equal(await otherModal.isVisible(), true, "Round 1 must not overwrite an already open modal");
       assert.equal(await page.locator("#modal .lib-update-batch").count(), 0);
       await press(page, otherModal.locator(".bar button", { hasText: "Keep mine" }));
@@ -1080,6 +1274,7 @@ for (const engine of ENGINES) {
       const p2 = await openSkillsPage(browser, {
         lang: "en",
         width: 860,
+        trackFetch: true,
         serverOpts: {
           state: state2,
           posts: posts2,
@@ -1097,12 +1292,16 @@ for (const engine of ENGINES) {
       await busyBar.waitFor();
       assert.equal(await busyBar.isDisabled(), true);
       assert.equal((await busyBar.textContent()).trim(), "Updating…");
-      await p2.page.evaluate(() => {
+      const clickCounts2 = await p2.page.evaluate(() => {
+        const before = window.__batchUpdateFetches.length;
         document.querySelector("#view-library .row-head button.lib-updall.lib-updallnow")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        return { before, after: window.__batchUpdateFetches.length };
       });
-      assert.equal(posts2.length, 1);
+      assert.deepEqual(clickCounts2, { before: 1, after: 1 }, "concurrent Update all click must not initiate a second fetch");
       r1Gate2.resolve();
       await p2.page.waitForFunction(() => document.querySelector("#status")?.textContent.includes("2 skills up to date"));
+      assert.equal(await p2.page.evaluate(() => window.__batchUpdateFetches.length), 1, "browser fetch count stays 1 after Update all settles");
+      assert.equal(posts2.length, 1, "route post count stays 1 after Update all settles");
       assert.deepEqual(dialogs, []);
       assert.deepEqual(errors, []);
       assert.deepEqual(p2.dialogs, []);
