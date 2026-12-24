@@ -539,3 +539,150 @@ func TestUpdateSomeSkillsReplacingHoldsNewWarnings(t *testing.T) {
 		t.Errorf("unexpected backup when update was held: %v", got)
 	}
 }
+
+func TestUpdateRecoveredEditedSkillClearsGone(t *testing.T) {
+	sandbox(t)
+	repos := map[string]map[string]string{
+		"owner/repo": {
+			"skills/pdf/SKILL.md": "---\nname: pdf\ndescription: PDFs one\n---\n",
+			"skills/pdf/forms.md": "forms one",
+		},
+	}
+	fmu, _, _ := fakeCountedSkillTarball(t, repos)
+	ok(t)(InstallSkills("owner/repo", []string{"skills/pdf"}, []string{"claude"}))
+	write(t, filepath.Join(skillDir("pdf"), "forms.md"), "my pdf")
+
+	fmu.Lock()
+	delete(repos["owner/repo"], "skills/pdf/SKILL.md")
+	fmu.Unlock()
+	goneRes := ok(t)(UpdateSkills())
+	if !slices.Equal(goneRes.Gone, []string{"pdf"}) {
+		t.Fatalf("first update gone = %v, want [pdf]", goneRes.Gone)
+	}
+	if s := skillView(t, "pdf"); s.Gone == "" || s.Check == nil || s.Check.Status != "gone" {
+		t.Fatalf("pdf should be marked gone before recovery: gone=%q check=%+v", s.Gone, s.Check)
+	}
+
+	fmu.Lock()
+	repos["owner/repo"]["skills/pdf/SKILL.md"] = "---\nname: pdf\ndescription: PDFs two\n---\n"
+	repos["owner/repo"]["skills/pdf/forms.md"] = "forms two"
+	fmu.Unlock()
+	recRes := ok(t)(UpdateSkills())
+	if !slices.Equal(recRes.Edited, []string{"pdf"}) {
+		t.Fatalf("recovered edited = %v, want [pdf]", recRes.Edited)
+	}
+	if len(recRes.Gone) != 0 {
+		t.Fatalf("recovered gone = %v, want empty", recRes.Gone)
+	}
+	if s := skillView(t, "pdf"); s.Gone != "" || (s.Check != nil && s.Check.Status == "gone") {
+		t.Fatalf("pdf still stuck gone after recovery: gone=%q check=%+v", s.Gone, s.Check)
+	}
+	if got := read(t, filepath.Join(skillDir("pdf"), "forms.md")); got != "my pdf" {
+		t.Fatalf("local edit overwritten on recovery: %q", got)
+	}
+}
+
+func TestUpdateRescindedWarningClearsHeld(t *testing.T) {
+	sandbox(t)
+	forgetAutoUpdate(t)
+	repos := map[string]map[string]string{
+		"owner/repo": {
+			"skills/pdf/SKILL.md": cleanPDF,
+		},
+	}
+	fmu, _, _ := fakeCountedSkillTarball(t, repos)
+	ok(t)(InstallSkills("owner/repo", []string{"skills/pdf"}, []string{"claude"}))
+	write(t, filepath.Join(skillDir("pdf"), "SKILL.md"), cleanPDF+"Mine.\n")
+
+	fmu.Lock()
+	repos["owner/repo"]["skills/pdf/setup.md"] = loader
+	fmu.Unlock()
+	heldRes := ok(t)(UpdateSkills())
+	if !slices.Equal(heldRes.Edited, []string{"pdf"}) {
+		t.Fatalf("held round edited = %v, want [pdf]", heldRes.Edited)
+	}
+	if s := skillView(t, "pdf"); s.Check == nil || s.Check.Held == nil {
+		t.Fatalf("expected stale Held check after warned fetch, got %+v", s.Check)
+	}
+
+	fmu.Lock()
+	delete(repos["owner/repo"], "skills/pdf/setup.md")
+	repos["owner/repo"]["skills/pdf/SKILL.md"] = cleanPDF + "Clean v2.\n"
+	fmu.Unlock()
+	cleanRes := ok(t)(UpdateSkills())
+	if !slices.Equal(cleanRes.Edited, []string{"pdf"}) {
+		t.Fatalf("clean round edited = %v, want [pdf]", cleanRes.Edited)
+	}
+	if len(cleanRes.Warned) != 0 {
+		t.Fatalf("clean round warned = %+v, want empty", cleanRes.Warned)
+	}
+	if s := skillView(t, "pdf"); s.Check != nil && s.Check.Held != nil {
+		t.Fatalf("stale Held check was not cleared: %+v", s.Check)
+	}
+	if got := read(t, filepath.Join(skillDir("pdf"), "SKILL.md")); got != cleanPDF+"Mine.\n" {
+		t.Fatalf("local edit overwritten when warning was rescinded: %q", got)
+	}
+}
+
+func TestUpdateSomeSkillsReplacingReportsBackedUpPlainAndMissing(t *testing.T) {
+	sandbox(t)
+	repos := map[string]map[string]string{
+		"owner/repo": {
+			"skills/kept-ed/SKILL.md":  "---\nname: kept-ed\ndescription: Kept one\n---\n",
+			"skills/kept-ed/forms.md":  "kept one",
+			"skills/reverted/SKILL.md": "---\nname: reverted\ndescription: Reverted one\n---\n",
+			"skills/reverted/forms.md": "reverted one",
+			"skills/removed/SKILL.md":  "---\nname: removed\ndescription: Removed one\n---\n",
+		},
+	}
+	fmu, _, _ := fakeCountedSkillTarball(t, repos)
+	ok(t)(InstallSkills("owner/repo", []string{"skills/kept-ed", "skills/reverted", "skills/removed"}, []string{"claude"}))
+
+	write(t, filepath.Join(skillDir("kept-ed"), "forms.md"), "my kept edit")
+	// Edit reverted, then restore exact fetched bytes before Round 2.
+	write(t, filepath.Join(skillDir("reverted"), "forms.md"), "temp edit")
+	write(t, filepath.Join(skillDir("reverted"), "forms.md"), "reverted one")
+	ok(t)(RemoveSkills([]string{"removed"}))
+
+	mu.Lock()
+	l, err := load()
+	if err == nil {
+		l.Skills = append(l.Skills, &Skill{Name: "local-only"})
+		err = l.save()
+	}
+	mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fmu.Lock()
+	repos["owner/repo"]["skills/kept-ed/forms.md"] = "kept two"
+	repos["owner/repo"]["skills/reverted/forms.md"] = "reverted two"
+	fmu.Unlock()
+
+	res := ok(t)(UpdateSomeSkillsReplacing([]string{"kept-ed", "reverted", "removed", "removed", "local-only"}))
+	if !slices.Equal(res.Updated, []string{"kept-ed", "reverted"}) {
+		t.Errorf("updated = %v, want [kept-ed reverted]", res.Updated)
+	}
+	if !slices.Equal(res.BackedUp, []string{"kept-ed"}) {
+		t.Errorf("backedUp = %v, want [kept-ed]", res.BackedUp)
+	}
+	if got := keptBackups(t, "kept-ed"); len(got) != 1 || read(t, got[0]) != "my kept edit" {
+		t.Errorf("kept-ed backups = %v, want 1 with local edit", got)
+	}
+	if got := keptBackups(t, "reverted"); len(got) != 0 {
+		t.Errorf("reverted backups = %v, want none", got)
+	}
+	var removedCount, localCount int
+	for _, p := range res.Unupdated {
+		if p.What == "skill:removed" && p.Error == "no skill called removed" {
+			removedCount++
+		}
+		if p.What == "skill:local-only" && p.Error == "local-only isn't from GitHub or a git repository; it's kept as it is" {
+			localCount++
+		}
+	}
+	if removedCount != 1 || localCount != 1 || len(res.Unupdated) != 2 {
+		t.Errorf("unupdated = %+v, want exact single entries for removed and local-only", res.Unupdated)
+	}
+}

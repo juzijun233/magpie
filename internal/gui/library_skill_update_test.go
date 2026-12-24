@@ -109,6 +109,7 @@ type updateSomeResponse struct {
 	Result struct {
 		Updated   []string             `json:"updated"`
 		Edited    []string             `json:"edited"`
+		BackedUp  []string             `json:"backedUp"`
 		Installed []string             `json:"installed"`
 		Unupdated []library.Problem    `json:"unupdated"`
 		Warned    []library.HeldUpdate `json:"warned"`
@@ -224,6 +225,9 @@ func TestSkillsUpdateSomeEditedAndReplace(t *testing.T) {
 	if !slices.Equal(third.Result.Updated, []string{"pdf"}) {
 		t.Fatalf("updated = %v, want [pdf] (body: %s)", third.Result.Updated, rec.Body)
 	}
+	if !slices.Equal(third.Result.BackedUp, []string{"pdf"}) {
+		t.Fatalf("backedUp = %v, want [pdf] (body: %s)", third.Result.BackedUp, rec.Body)
+	}
 	if len(third.Result.Edited) != 0 {
 		t.Fatalf("edited = %v, want empty", third.Result.Edited)
 	}
@@ -280,5 +284,44 @@ func TestSkillsUpdateSomeNotOnAdminAPI(t *testing.T) {
 	rec := adminAs(t, lib, "POST", "/library/skills/update-some", `{"names":["pdf"],"replace":true}`)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("POST /library/skills/update-some on admin API: %d %s, want 404", rec.Code, rec.Body)
+	}
+}
+
+func TestSkillsUpdateAllIgnoresReplaceTrue(t *testing.T) {
+	_, addr, commit := setupGitSkillSandbox(t, map[string]string{
+		"skills/pdf/SKILL.md": "---\nname: pdf\ndescription: PDFs one\n---\n",
+		"skills/pdf/forms.md": "forms one",
+	})
+	if _, err := library.InstallSkills(addr, []string{"skills/pdf"}, []string{"claude"}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(library.SkillPath("pdf"), "forms.md"), "my pdf")
+	commit(map[string]string{
+		"skills/pdf/forms.md": "forms two",
+	})
+
+	rec := httptest.NewRecorder()
+	Handler(nil, nil).ServeHTTP(rec, httptest.NewRequest("POST", "/api/library/skills/update-all", strings.NewReader(`{"replace":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/library/skills/update-all: %d %s", rec.Code, rec.Body)
+	}
+	var resp updateSomeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("%v: %s", err, rec.Body)
+	}
+	if !slices.Equal(resp.Result.Edited, []string{"pdf"}) {
+		t.Fatalf("edited = %v, want [pdf] (body: %s)", resp.Result.Edited, rec.Body)
+	}
+	if !slices.ContainsFunc(resp.Result.Unupdated, func(p library.Problem) bool { return p.What == "skill:pdf" }) {
+		t.Fatalf("unupdated = %+v, want skill:pdf", resp.Result.Unupdated)
+	}
+	if len(resp.Result.Updated) != 0 || len(resp.Result.BackedUp) != 0 {
+		t.Fatalf("updated=%v backedUp=%v, want both empty", resp.Result.Updated, resp.Result.BackedUp)
+	}
+	if got := readFile(t, filepath.Join(library.SkillPath("pdf"), "forms.md")); got != "my pdf" {
+		t.Fatalf("pdf overwritten despite update-all ignoring replace:true: %q", got)
+	}
+	if backups, _ := filepath.Glob(filepath.Join(library.BackupDir(), "*", "library", "skills", "pdf", "forms.md")); len(backups) != 0 {
+		t.Fatalf("unexpected backup created by update-all: %v", backups)
 	}
 }

@@ -20381,7 +20381,7 @@ const I18N = {
     "Ungroup": "グループ解除",
     "Group": "グループ化",
     "{n} couldn't be checked: {error}": "{n} 個を確認できませんでした：{error}",
-    "Not checked": "未確認",
+    "Not checked": "確認できませんでした",
     "Remove {name}?": "{name} を削除しますか？",
     "Uninstall…": "アンインストール…",
     "Uninstall magpie": "magpie をアンインストール",

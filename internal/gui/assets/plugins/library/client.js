@@ -10225,7 +10225,9 @@ magpie.plugin("library", (ctx) => {
       // a skill added to a folder the user took whole comes in with an
       // update (vizmoe42 on X), and is counted in it
       const autoNew = (lib.newSkills || []).filter((n) => n.auto);
-      if (stale.length || autoNew.length) {
+      const hasBarUpdate = stale.length > 0 || autoNew.length > 0;
+      const staleCoversFresh = fresh.length > 0 && fresh.every((s) => stale.some((x) => x.name === s.name));
+      if (hasBarUpdate) {
         const n = stale.length + autoNew.length;
         const u = button(updatingAll ? t("Updating…") : t("Update {n}", { n }), "action lib-updall", async (e, b) => {
           if (updatingAll || modal?.busy?.()) return;
@@ -10244,14 +10246,16 @@ magpie.plugin("library", (ctx) => {
           ? autoNew.length === 1 ? newAddTip(autoNew[0]) : t("Adds the {n} skills, each for the agents that have its repository's other skills", { n: autoNew.length })
           : stale.length === 1 ? t("Fetch {name} from GitHub again", { name: stale[0].name }) : t("Fetch the {n} skills GitHub changed again", { n: stale.length });
         rh.append(u);
-      } else if (fresh.length > 1) {
+      }
+      if (fresh.length > 1 && (!hasBarUpdate || !staleCoversFresh)) {
         // picked from the menu: the bar says it is at work till it is done
         const u = button(updatingAll ? t("Updating…") : t("Update all"), "action lib-updall lib-updallnow", async () => {
           await updateAllSkills();
         });
         u.title = t("Fetch the {n} skills from GitHub again", { n: fresh.length });
         u.disabled = updatingAll;
-        if (updatingAll) { u.classList.add("busy"); rh.append(u); }
+        u.classList.toggle("busy", updatingAll);
+        if (updatingAll && !hasBarUpdate) rh.append(u);
         else updAll = [u, GLYPH.down];
       }
       // every one kept in ~/.agents/skills, moved into the library at once
@@ -12640,10 +12644,7 @@ magpie.plugin("library", (ctx) => {
       const res = v.result || {};
       const no1 = res.unupdated || [], gone1 = res.gone || [];
       const warned1 = [...(res.warned || [])];
-      const editedRaw = Array.isArray(res.edited)
-        ? res.edited
-        : no1.filter((p) => p.what?.startsWith("skill:") && lib.skills.some((s) => s.edited && "skill:" + s.name === p.what))
-          .map((p) => p.what.slice("skill:".length));
+      const editedRaw = Array.isArray(res.edited) ? res.edited : [];
       const editedUnique = [...new Set(editedRaw)];
       const editedSet = new Set(editedUnique);
       const failed1 = no1.filter((p) => !(p.what?.startsWith("skill:") && editedSet.has(p.what.slice("skill:".length))));
@@ -12693,7 +12694,7 @@ magpie.plugin("library", (ctx) => {
         problems: res.problems || [],
       };
       const modalEl = $("#modal");
-      if (modal != null || (modalEl && !modalEl.hidden && !modalEl.classList.contains("out"))) {
+      if (modal != null || page?.hidden || tab !== "skills" || !page.querySelector(".lib-skillshead") || (modalEl && !modalEl.hidden && !modalEl.classList.contains("out"))) {
         await reportBatchUpdate(round1, null, conflicts.length);
         return;
       }
@@ -12722,10 +12723,20 @@ magpie.plugin("library", (ctx) => {
     const r2EditedSet = new Set(r2?.edited || []);
     const r2Failed = (r2?.unupdated || []).filter((p) => !(p.what?.startsWith("skill:") && r2EditedSet.has(p.what.slice("skill:".length))));
     const failed = [...(r1.failed || []), ...r2Failed];
+    const told = [], seenProb = new Set();
+    for (const p of written([...(r1.problems || []), ...(r2?.problems || [])])) {
+      const k = [p.agent, p.what, p.error].join("\0");
+      if (seenProb.has(k)) continue;
+      seenProb.add(k);
+      told.push(p);
+    }
     const hasWarned = warnedList.length > 0;
     const warned = await formatWarned(warnedList);
-    const up = r1.updated?.length || 0;
-    const replaced = r2?.updated?.length || 0;
+    const r2Updated = r2?.updated || [];
+    const r2BackedUp = Array.isArray(r2?.backedUp) ? [...new Set(r2.backedUp)].filter((n) => r2Updated.includes(n)) : [];
+    const r2Plain = r2Updated.length - r2BackedUp.length;
+    const up = (r1.updated?.length || 0) + r2Plain;
+    const replaced = r2BackedUp.length;
     const added = r1.installed?.length || 0;
     const parts = [];
     if (gone.length) parts.push(goneSaid(gone));
@@ -12738,12 +12749,13 @@ magpie.plugin("library", (ctx) => {
     if (up) parts.push(t("{n} up to date", { n: up }));
     if (replaced) parts.push(replaced === 1 ? t("1 replaced from upstream (backup kept)") : t("{n} replaced from upstream (backup kept)", { n: replaced }));
     if (added) parts.push(added === 1 ? t("1 skill installed") : t("{n} skills installed", { n: added }));
-    const isWarn = gone.length > 0 || failed.length > 0 || hasWarned || keptCount > 0;
+    if (told.length) {
+      const p = told[0];
+      parts.push(t("{agent}: {error}", { agent: tilde(nameOf(p.agent)), error: p.error }) + (told.length > 1 ? " " + t("(and {n} more)", { n: told.length - 1 }) : ""));
+    }
+    const isWarn = gone.length > 0 || failed.length > 0 || hasWarned || keptCount > 0 || told.length > 0;
     if (parts.length) {
-      const problems = [...(r1.problems || []), ...(r2?.problems || [])];
-      if (!isWarn && written(problems).length) report({ problems }, parts.join(" · "));
-      else if (isWarn) status(parts.join(" · "), "warn", 10000);
-      else status(parts.join(" · "), "ok");
+      status(parts.join(" · "), isWarn ? "warn" : "ok", isWarn ? 10000 : undefined);
     } else {
       report(r2 || r1, t("{n} skills up to date", { n: 0 }));
     }
@@ -12895,7 +12907,7 @@ magpie.plugin("library", (ctx) => {
       btnApply.disabled = submitting || picked.size === 0;
       btnApply.textContent = picked.size ? t("Apply ({n})", { n: picked.size }) : t("Apply");
       countEl.textContent = query
-        ? t("Showing {shown} / {total} · Selected {selected}", { shown: matchedCount, total: conflicts.length, selected: picked.size })
+        ? t("Matched {shown} / {total} · Selected {selected}", { shown: matchedCount, total: conflicts.length, selected: picked.size })
         : t("Selected {selected} / {total}", { selected: picked.size, total: conflicts.length });
     };
 
@@ -12934,7 +12946,7 @@ magpie.plugin("library", (ctx) => {
       const nameEl = el("span", "name", s.name);
       nameEl.title = s.name;
       top.append(nameEl);
-      if (g.mine) {
+      if (g.mine || (g.owner && !g.parts)) {
         const repo = skillRepo(s);
         if (repo) {
           const repoEl = el("span", "lib-batch-repo mono", repoLabel(repo));

@@ -31,6 +31,9 @@ type Result struct {
 	// they were fetched and left as they are (skill_changed.go); they
 	// are also listed in Unupdated for callers that read only that.
 	Edited []string `json:"edited,omitempty"`
+	// BackedUp are, for an update of skills, the ones whose replaced
+	// local version was moved into the backups.
+	BackedUp []string `json:"backedUp,omitempty"`
 	// Current is, for an update of one skill or of plugins, those whose
 	// fetched files are the ones they already had
 	Current []string `json:"current,omitempty"`

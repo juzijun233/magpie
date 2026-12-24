@@ -2422,10 +2422,12 @@ func updateSkills(names []string, replace bool, take func(*Library, *fetcher) []
 		wg     sync.WaitGroup
 		sem    = make(chan struct{}, 4)
 	)
+	seen := map[string]bool{}
 	for _, s := range l.Skills {
 		if !updatable(s) || names != nil && !slices.Contains(names, s.Name) {
 			continue
 		}
+		seen[s.Name] = true
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -2450,6 +2452,20 @@ func updateSkills(names []string, replace bool, take func(*Library, *fetcher) []
 		}()
 	}
 	wg.Wait()
+	if replace && names != nil {
+		added := map[string]bool{}
+		for _, name := range names {
+			if seen[name] || added[name] {
+				continue
+			}
+			added[name] = true
+			if l.skill(name) == nil {
+				failed = append(failed, Problem{What: "skill:" + name, Error: fmt.Sprintf("no skill called %s", name)})
+			} else {
+				failed = append(failed, Problem{What: "skill:" + name, Error: fmt.Sprintf("%s isn't from GitHub or a git repository; it's kept as it is", name)})
+			}
+		}
+	}
 	// and the skills added since to a folder the user took whole
 	// (takesAll), fetched as the others are, before the change begins
 	var (
@@ -2474,20 +2490,34 @@ func updateSkills(names []string, replace bool, take func(*Library, *fetcher) []
 	sort.Slice(failed, func(i, j int) bool { return failed[i].What < failed[j].What })
 	in := &installed{}
 	res, err := change(func(l *Library) error {
-		var names []string
+		var goneNames []string
+		there := make([]string, 0, len(ups))
 		checks.Lock()
 		for _, g := range gone {
-			names = append(names, g.Name)
+			goneNames = append(goneNames, g.Name)
 			checks.m[g.Name] = goneCheck(g)
 		}
+		for _, up := range ups {
+			there = append(there, up.name)
+			if c, ok := checks.m[up.name]; ok && c.Status == "gone" {
+				delete(checks.m, up.name)
+			}
+		}
 		checks.Unlock()
-		l.setGone(names, nil)
+		l.setGone(goneNames, there)
 		targets := Targets()
 		for _, up := range ups {
 			s := l.skill(up.name)
 			waits := up.waits(s)
 			if waits {
 				holdUpdate(up.held)
+			} else {
+				checks.Lock()
+				if c, ok := checks.m[up.name]; ok && c.Held != nil {
+					c.Held = nil
+					checks.m[up.name] = c
+				}
+				checks.Unlock()
 			}
 			if !replace && s != nil {
 				if edited, _ := l.editState(s, targets); edited {
@@ -2521,13 +2551,19 @@ func updateSkills(names []string, replace bool, take func(*Library, *fetcher) []
 	}
 	res.Installed, res.Skipped = in.added, in.skipped
 	res.Updated = []string{}
+	var backedUp []string
 	for _, up := range ups {
 		if !slices.ContainsFunc(failed, func(p Problem) bool { return p.What == "skill:"+up.name }) &&
 			!slices.ContainsFunc(held, func(h HeldUpdate) bool { return h.Name == up.name && h.ID == "" }) {
 			res.Updated = append(res.Updated, up.name)
+			if up.backedUp {
+				backedUp = append(backedUp, up.name)
+			}
 		}
 	}
 	sort.Strings(res.Updated)
+	sort.Strings(backedUp)
+	res.BackedUp = backedUp
 	sort.Strings(editedNames)
 	res.Edited = editedNames
 	res.Unupdated = failed
@@ -2634,13 +2670,14 @@ func (f *fetcher) clean() {
 
 // skillUpdate is a skill fetched again, ready to take the old one's place.
 type skillUpdate struct {
-	name   string
-	src    *Source
-	adopt  bool
-	from   string
-	commit string      // the commit a git repository was fetched at
-	hash   string      // of what was fetched, once check read it
-	held   *HeldUpdate // the new warnings it would bring (check)
+	name     string
+	src      *Source
+	adopt    bool
+	from     string
+	commit   string      // the commit a git repository was fetched at
+	hash     string      // of what was fetched, once check read it
+	held     *HeldUpdate // the new warnings it would bring (check)
+	backedUp bool        // replaced local version was moved into backups
 }
 
 func (f *fetcher) prepare(s *Skill) (*skillUpdate, error) {
@@ -2772,6 +2809,7 @@ func (up *skillUpdate) apply(l *Library, targets []*Target) error {
 			// the update is in; what it replaced stays beside it, not lost
 			return fmt.Errorf("%s is updated, but the version it replaced couldn't be kept with the backups and is at %s: %w", name, old, err)
 		}
+		up.backedUp = true
 	}
 	return os.RemoveAll(old)
 }
