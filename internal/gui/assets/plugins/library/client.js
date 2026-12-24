@@ -10227,13 +10227,19 @@ magpie.plugin("library", (ctx) => {
       const autoNew = (lib.newSkills || []).filter((n) => n.auto);
       if (stale.length || autoNew.length) {
         const n = stale.length + autoNew.length;
-        const u = button(t("Update {n}", { n }), "action lib-updall", async (e, b) => {
+        const u = button(updatingAll ? t("Updating…") : t("Update {n}", { n }), "action lib-updall", async (e, b) => {
+          if (updatingAll || modal?.busy?.()) return;
+          if (stale.length) {
+            await updateAllSkills(stale.map((s) => s.name), autoNew.map((m) => m.id));
+            return;
+          }
           b.classList.add("busy");
           b.textContent = t("Updating…");
-          if (stale.length) await updateAllSkills(stale.map((s) => s.name), autoNew.map((m) => m.id));
-          else await change("skills/add-new", { names: autoNew.map((m) => m.id) }, autoNew.length === 1 ? t("1 skill installed") : t("{n} skills installed", { n: autoNew.length }), undefined, t("Updating…"));
+          await change("skills/add-new", { names: autoNew.map((m) => m.id) }, autoNew.length === 1 ? t("1 skill installed") : t("{n} skills installed", { n: autoNew.length }), undefined, t("Updating…"));
           b.classList.remove("busy");
         });
+        u.disabled = updatingAll;
+        if (updatingAll) u.classList.add("busy");
         u.title = !stale.length
           ? autoNew.length === 1 ? newAddTip(autoNew[0]) : t("Adds the {n} skills, each for the agents that have its repository's other skills", { n: autoNew.length })
           : stale.length === 1 ? t("Fetch {name} from GitHub again", { name: stale[0].name }) : t("Fetch the {n} skills GitHub changed again", { n: stale.length });
@@ -10241,11 +10247,7 @@ magpie.plugin("library", (ctx) => {
       } else if (fresh.length > 1) {
         // picked from the menu: the bar says it is at work till it is done
         const u = button(updatingAll ? t("Updating…") : t("Update all"), "action lib-updall lib-updallnow", async () => {
-          updatingAll = true;
-          render();
           await updateAllSkills();
-          updatingAll = false;
-          render();
         });
         u.title = t("Fetch the {n} skills from GitHub again", { n: fresh.length });
         u.disabled = updatingAll;
@@ -10924,11 +10926,11 @@ magpie.plugin("library", (ctx) => {
     // same button, so the heading doesn't say it twice (jtbbtnt54249 on X)
     const barSame = stale.length === lib.skills.filter(updatesInBatch).length;
     if (stale.length && !barSame) {
-      const u = button(t("Update {n}", { n: stale.length }), "action lib-updall", async (e, b) => {
-        b.classList.add("busy");
-        b.textContent = t("Updating…");
+      const u = button(updatingAll ? t("Updating…") : t("Update {n}", { n: stale.length }), "action lib-updall", async () => {
         await updateAllSkills(stale.map((s) => s.name));
       });
+      u.disabled = updatingAll;
+      if (updatingAll) u.classList.add("busy");
       u.title = stale.length === 1 ? t("Fetch {name} from GitHub again", { name: stale[0].name }) : t("Fetch the {n} skills GitHub changed again", { n: stale.length });
       tags.append(u);
     }
@@ -12619,7 +12621,19 @@ magpie.plugin("library", (ctx) => {
   // to have changed. adds are the new skills of a folder taken whole the
   // heading's Update counts with them, by ID: an update of names takes in
   // only those (#9244).
+  async function formatWarned(list) {
+    if (!list.length) return "";
+    const said = (await loadCheck())?.heldSaid(list);
+    if (said) return said;
+    const names = list.map((h) => h?.name || h?.id).filter(Boolean);
+    return names.length ? t("Update has new warnings") + ": " + names.join(", ") : t("Update has new warnings");
+  }
+
   async function updateAllSkills(names, adds) {
+    if (updatingAll || modal?.busy?.()) return;
+    updatingAll = true;
+    render();
+    let modalOpened = false;
     try {
       const v = await api(names ? "library/skills/update-some" : "library/skills/update-all", names ? (adds?.length ? { names, new: adds } : { names }) : {});
       take(v);
@@ -12634,13 +12648,11 @@ magpie.plugin("library", (ctx) => {
       const editedSet = new Set(editedUnique);
       const failed1 = no1.filter((p) => !(p.what?.startsWith("skill:") && editedSet.has(p.what.slice("skill:".length))));
       const warnedSeen = new Set(warned1.map((h) => h.name));
-      const heldExcluded = new Set();
       const conflicts = [];
       for (const name of editedUnique) {
         const s = lib.skills.find((x) => x.name === name);
         if (!s || isGone(s)) continue;
         if (s.check?.held != null) {
-          heldExcluded.add(name);
           const h = s.check.held.name ? s.check.held : { ...s.check.held, name: s.name };
           if (!warnedSeen.has(h.name)) {
             warned1.push(h);
@@ -12655,9 +12667,9 @@ magpie.plugin("library", (ctx) => {
         // skills a folder taken whole added since, taken in with the update
         const added = res.installed?.length || 0;
         const addedSaid = added === 1 ? t("1 skill installed") : t("{n} skills installed", { n: added });
-        const kept = editedUnique.filter((name) => !heldExcluded.has(name) && lib.skills.some((s) => s.name === name && !isGone(s)));
-        const warned = warned1.length ? (await loadCheck())?.heldSaid(warned1) : "";
-        if (failed1.length || kept.length || gone1.length || warned) {
+        const hasWarned = warned1.length > 0;
+        const warned = await formatWarned(warned1);
+        if (failed1.length || gone1.length || hasWarned) {
           const parts = [];
           if (gone1.length) parts.push(goneSaid(gone1));
           if (failed1.length) {
@@ -12665,13 +12677,11 @@ magpie.plugin("library", (ctx) => {
             parts.push(t("{name} wasn't updated: {error}", { name: p.what.replace(/^skill:/, ""), error: p.error }) + (failed1.length > 1 ? " " + t("(and {n} more)", { n: failed1.length - 1 }) : ""));
           }
           if (warned) parts.push(warned);
-          if (kept.length) parts.push(t("Kept as you changed them: {names}. Update each from its row to replace your changes.", { names: kept.join(", ") }));
           if (up) parts.push(t("{n} up to date", { n: up }));
           if (added) parts.push(addedSaid);
           status(parts.join(" · "), "warn", 10000);
         } else if (added) status(addedSaid + (up ? " · " + t("{n} skills up to date", { n: up }) : ""), "ok");
         else report(res, t("{n} skills up to date", { n: up }));
-        render();
         return;
       }
       const round1 = {
@@ -12682,10 +12692,22 @@ magpie.plugin("library", (ctx) => {
         failed: failed1,
         problems: res.problems || [],
       };
+      const modalEl = $("#modal");
+      if (modal != null || (modalEl && !modalEl.hidden && !modalEl.classList.contains("out"))) {
+        await reportBatchUpdate(round1, null, conflicts.length);
+        return;
+      }
+      updatingAll = false;
       render();
       confirmUpdateEditedBatch(conflicts, round1);
+      modalOpened = true;
     } catch (e) {
       status(e.message, "err", 6000);
+    } finally {
+      if (!modalOpened) {
+        updatingAll = false;
+        render();
+      }
     }
   }
 
@@ -12700,7 +12722,8 @@ magpie.plugin("library", (ctx) => {
     const r2EditedSet = new Set(r2?.edited || []);
     const r2Failed = (r2?.unupdated || []).filter((p) => !(p.what?.startsWith("skill:") && r2EditedSet.has(p.what.slice("skill:".length))));
     const failed = [...(r1.failed || []), ...r2Failed];
-    const warned = warnedList.length ? (await loadCheck())?.heldSaid(warnedList) : "";
+    const hasWarned = warnedList.length > 0;
+    const warned = await formatWarned(warnedList);
     const up = r1.updated?.length || 0;
     const replaced = r2?.updated?.length || 0;
     const added = r1.installed?.length || 0;
@@ -12715,7 +12738,7 @@ magpie.plugin("library", (ctx) => {
     if (up) parts.push(t("{n} up to date", { n: up }));
     if (replaced) parts.push(replaced === 1 ? t("1 replaced from upstream (backup kept)") : t("{n} replaced from upstream (backup kept)", { n: replaced }));
     if (added) parts.push(added === 1 ? t("1 skill installed") : t("{n} skills installed", { n: added }));
-    const isWarn = gone.length > 0 || failed.length > 0 || !!warned || keptCount > 0;
+    const isWarn = gone.length > 0 || failed.length > 0 || hasWarned || keptCount > 0;
     if (parts.length) {
       const problems = [...(r1.problems || []), ...(r2?.problems || [])];
       if (!isWarn && written(problems).length) report({ problems }, parts.join(" · "));
@@ -12742,13 +12765,6 @@ magpie.plugin("library", (ctx) => {
     }
     const leadText = t("The others were updated where possible. Choose which local changes to replace with upstream versions. Your versions are kept in magpie's backups.");
     const lead = el("p", "lib-confirm", r1Parts.length ? r1Parts.join(" · ") + " · " + leadText : leadText);
-    if (round1.warned.length) {
-      withCheck((k) => {
-        const w = k.heldSaid(round1.warned);
-        if (!w || !lead.isConnected) return;
-        lead.textContent = [...r1Parts, w].join(" · ") + " · " + leadText;
-      });
-    }
     ed.append(lead);
 
     const search = el("input", "lib-filter lib-batch-search");
@@ -12807,26 +12823,32 @@ magpie.plugin("library", (ctx) => {
       tree.push({ key: fg.key, g: fg, title: fg.mine, parts: null, entries });
     }
 
-    let shownNames = [];
+    let matchedCount = 0;
+    let visibleNames = [];
     let groupCbs = []; // { cb, names }
     let rowCbs = [];   // { cb, row, name }
     let foldBtns = [];
 
     const paintTri = (cb, names) => {
+      if (!names.length) {
+        cb.checked = false;
+        cb.indeterminate = false;
+        return;
+      }
       const sel = names.filter((n) => picked.has(n)).length;
-      cb.checked = names.length > 0 && sel === names.length;
+      cb.checked = sel === names.length;
       cb.indeterminate = sel > 0 && sel < names.length;
     };
 
     const toolbar = el("div", "lib-batch-bar");
     const btnAll = button(t("Select all"), "lib-updall lib-batch-all", () => {
-      if (submitting || !shownNames.length) return;
-      for (const n of shownNames) picked.add(n);
+      if (submitting || !visibleNames.length) return;
+      for (const n of visibleNames) picked.add(n);
       syncControls();
     });
     const btnInvert = button(t("Invert selection"), "lib-updall lib-batch-invert", () => {
-      if (submitting || !shownNames.length) return;
-      for (const n of shownNames) {
+      if (submitting || !visibleNames.length) return;
+      for (const n of visibleNames) {
         if (picked.has(n)) picked.delete(n);
         else picked.add(n);
       }
@@ -12856,7 +12878,7 @@ magpie.plugin("library", (ctx) => {
 
     const syncControls = () => {
       for (const item of groupCbs) {
-        item.cb.disabled = submitting;
+        item.cb.disabled = submitting || item.names.length === 0;
         paintTri(item.cb, item.names);
       }
       for (const item of rowCbs) {
@@ -12866,14 +12888,14 @@ magpie.plugin("library", (ctx) => {
       }
       for (const b of foldBtns) b.disabled = submitting;
       search.disabled = submitting;
-      btnAll.disabled = submitting || shownNames.length === 0 || shownNames.every((n) => picked.has(n));
-      btnInvert.disabled = submitting || shownNames.length === 0;
+      btnAll.disabled = submitting || visibleNames.length === 0 || visibleNames.every((n) => picked.has(n));
+      btnInvert.disabled = submitting || visibleNames.length === 0;
       btnClear.disabled = submitting || picked.size === 0;
       btnSkip.disabled = submitting;
       btnApply.disabled = submitting || picked.size === 0;
       btnApply.textContent = picked.size ? t("Apply ({n})", { n: picked.size }) : t("Apply");
       countEl.textContent = query
-        ? t("Showing {shown} / {total} · Selected {selected}", { shown: shownNames.length, total: conflicts.length, selected: picked.size })
+        ? t("Showing {shown} / {total} · Selected {selected}", { shown: matchedCount, total: conflicts.length, selected: picked.size })
         : t("Selected {selected} / {total}", { selected: picked.size, total: conflicts.length });
     };
 
@@ -12932,18 +12954,18 @@ magpie.plugin("library", (ctx) => {
       return row;
     };
 
-    const buildHead = (cls, isOpen, label, mono, visCount, totalCount, visNames, foldKey, onFold) => {
+    const buildHead = (cls, isOpen, label, mono, visCount, totalCount, cbNames, foldKey, onFold) => {
       const hd = el("div", cls + (isOpen ? " open" : ""));
       const cb = el("input", "lib-batch-cb");
       cb.type = "checkbox";
       cb.setAttribute("aria-label", label);
-      cb.disabled = submitting;
+      cb.disabled = submitting || cbNames.length === 0;
       cb.onclick = (e) => {
         e.stopPropagation();
-        toggleNames(visNames);
+        toggleNames(cbNames);
       };
-      paintTri(cb, visNames);
-      groupCbs.push({ cb, names: visNames });
+      paintTri(cb, cbNames);
+      groupCbs.push({ cb, names: cbNames });
 
       const foldBtn = el("button", "lib-batch-fold");
       foldBtn.type = "button";
@@ -12973,7 +12995,8 @@ magpie.plugin("library", (ctx) => {
     const redrawList = (restoreFoldKey = "") => {
       const prevScroll = listBox.scrollTop;
       const frag = document.createDocumentFragment();
-      shownNames = [];
+      matchedCount = 0;
+      visibleNames = [];
       groupCbs = [];
       rowCbs = [];
       foldBtns = [];
@@ -12981,25 +13004,12 @@ magpie.plugin("library", (ctx) => {
       for (const group of tree) {
         const visEntries = group.entries.filter(matchEntry);
         if (!visEntries.length) continue;
-        const visNames = visEntries.map((item) => item.s.name);
-        shownNames.push(...visNames);
+        matchedCount += visEntries.length;
 
         const groupWrap = el("div", "lib-batch-group");
         const isOpen = openGroups.has(group.key);
-        groupWrap.append(buildHead(
-          "lib-batch-grouphead",
-          isOpen,
-          group.title,
-          !!group.g.repo,
-          visEntries.length,
-          group.entries.length,
-          visNames,
-          "g:" + group.key,
-          () => {
-            if (openGroups.has(group.key)) openGroups.delete(group.key);
-            else openGroups.add(group.key);
-          }
-        ));
+        const groupVisibleNames = [];
+        const childNodes = [];
 
         if (isOpen) {
           if (group.parts) {
@@ -13008,15 +13018,16 @@ magpie.plugin("library", (ctx) => {
               if (!pVis.length) continue;
               const pKey = group.key + "\n" + part.key;
               const pOpen = openParts.has(pKey);
-              const pNames = pVis.map((item) => item.s.name);
-              groupWrap.append(buildHead(
+              const pVisibleNames = pOpen ? pVis.map((item) => item.s.name) : [];
+              if (pVisibleNames.length) groupVisibleNames.push(...pVisibleNames);
+              childNodes.push(buildHead(
                 "lib-batch-subhead",
                 pOpen,
                 part.label,
                 !!(part.mono && part.key),
                 pVis.length,
                 part.entries.length,
-                pNames,
+                pVisibleNames,
                 "p:" + pKey,
                 () => {
                   if (openParts.has(pKey)) openParts.delete(pKey);
@@ -13024,17 +13035,36 @@ magpie.plugin("library", (ctx) => {
                 }
               ));
               if (pOpen) {
-                for (const item of pVis) groupWrap.append(buildRow(item.s, group.g, true));
+                for (const item of pVis) childNodes.push(buildRow(item.s, group.g, true));
               }
             }
           } else {
-            for (const item of visEntries) groupWrap.append(buildRow(item.s, group.g, false));
+            for (const item of visEntries) {
+              groupVisibleNames.push(item.s.name);
+              childNodes.push(buildRow(item.s, group.g, false));
+            }
           }
         }
+        visibleNames.push(...groupVisibleNames);
+        groupWrap.append(buildHead(
+          "lib-batch-grouphead",
+          isOpen,
+          group.title,
+          !!group.g.repo,
+          visEntries.length,
+          group.entries.length,
+          groupVisibleNames,
+          "g:" + group.key,
+          () => {
+            if (openGroups.has(group.key)) openGroups.delete(group.key);
+            else openGroups.add(group.key);
+          }
+        ));
+        for (const node of childNodes) groupWrap.append(node);
         frag.append(groupWrap);
       }
 
-      if (!shownNames.length) {
+      if (!matchedCount) {
         frag.append(el("div", "lib-batch-empty", t("Nothing matches this search.")));
       }
       listBox.replaceChildren(frag);
@@ -13066,6 +13096,7 @@ magpie.plugin("library", (ctx) => {
       if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); }
     };
 
+    let self;
     const submit = async () => {
       if (submitting || !picked.size) return;
       submitting = true;
@@ -13082,7 +13113,7 @@ magpie.plugin("library", (ctx) => {
         submitting = false;
         ed.removeAttribute("aria-busy");
         btnApply.removeAttribute("aria-busy");
-        closeLibModal(true);
+        if (modal === self) closeLibModal(true);
         render();
         await reportBatchUpdate(round1, res2, keptCount);
       } catch (e) {
@@ -13095,7 +13126,7 @@ magpie.plugin("library", (ctx) => {
     };
 
     redrawList();
-    modal = {
+    self = {
       dirty: () => false,
       busy: () => submitting,
       save: () => {},
@@ -13113,7 +13144,16 @@ magpie.plugin("library", (ctx) => {
       },
       onClose: () => { reportBatchUpdate(round1, null, conflicts.length); },
     };
+    modal = self;
     openLib(ed);
+    if (round1.warned.length) {
+      withCheck((k) => {
+        if (!lead.isConnected) return;
+        const w = k.heldSaid(round1.warned);
+        if (!w) return;
+        lead.textContent = [...r1Parts, w].join(" · ") + " · " + leadText;
+      });
+    }
   }
 
   // The new skills found in the agents taken over at once (newFoundPart):

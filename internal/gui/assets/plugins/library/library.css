@@ -1887,6 +1887,7 @@ button.lib-scanat { cursor: pointer; transition: color .15s ease; }
   gap: 10px;
 }
 .lib-update-batch > .ebody > * { grid-column: 1 / -1; min-width: 0; }
+.lib-update-batch .lib-confirm { overflow-wrap: anywhere; }
 .lib-update-batch .lib-batch-search { width: 100%; margin: 0; box-sizing: border-box; }
 .lib-update-batch .lib-batch-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .lib-update-batch .lib-batch-bar .lib-updall { height: 24px; padding: 0 9px; font-size: 12px; }
