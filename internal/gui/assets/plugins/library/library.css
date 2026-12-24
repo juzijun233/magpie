@@ -1879,3 +1879,175 @@ button.lib-scanat { cursor: pointer; transition: color .15s ease; }
 .art-acc-empty { font-size: 12px; color: var(--muted); }
 .art-acc-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 7px; background: var(--card-2); font-size: 12px; }
 .art-acc-btns { display: flex; gap: 6px; align-items: center; }
+
+/* batch replacement dialog for locally edited skills */
+.modal .editor.framed.lib-update-batch > .ebody {
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: 10px;
+}
+.lib-update-batch > .ebody > * { grid-column: 1 / -1; min-width: 0; }
+.lib-update-batch .lib-batch-search { width: 100%; margin: 0; box-sizing: border-box; }
+.lib-update-batch .lib-batch-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.lib-update-batch .lib-batch-bar .lib-updall { height: 24px; padding: 0 9px; font-size: 12px; }
+.lib-update-batch .lib-batch-bar .lib-updall:disabled { color: var(--faint); cursor: default; opacity: .6; }
+.lib-update-batch .lib-batch-bar .grow { flex: 1 1 8px; }
+.lib-update-batch .lib-batch-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lib-update-batch .lib-batch-list {
+  max-height: min(46dvh, 380px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+}
+.lib-update-batch .lib-batch-group + .lib-batch-group { border-top: 1px solid var(--line-2); }
+.lib-update-batch .lib-batch-grouphead,
+.lib-update-batch .lib-batch-subhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  background: var(--card-2);
+}
+.lib-update-batch .lib-batch-subhead {
+  padding-left: 26px;
+  background: color-mix(in srgb, var(--card-2) 45%, var(--card));
+  border-top: 1px solid var(--line-2);
+}
+.lib-update-batch .lib-batch-fold {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lib-update-batch .lib-batch-fold:disabled { cursor: default; opacity: .65; }
+.lib-update-batch .lib-batch-fold:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.lib-update-batch .lib-batch-fold .chev {
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--faint);
+  transition: transform .2s var(--ease);
+}
+.lib-update-batch .lib-batch-grouphead.open .chev,
+.lib-update-batch .lib-batch-subhead.open .chev { transform: rotate(90deg); }
+.lib-update-batch .lib-batch-fold .name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: calc(600 + var(--ui-shift, 0));
+  color: var(--fg);
+}
+.lib-update-batch .lib-batch-subhead .lib-batch-fold .name {
+  font-size: 11.5px;
+  font-weight: calc(500 + var(--ui-shift, 0));
+  color: var(--muted);
+}
+.lib-update-batch .lib-batch-fold .name.mono {
+  font-family: var(--code-font, var(--code));
+  font-weight: calc(600 + var(--code-shift, 0));
+}
+.lib-update-batch .lib-batch-subhead .lib-batch-fold .name.mono {
+  font-weight: calc(500 + var(--code-shift, 0));
+}
+.lib-update-batch .lib-batch-gcount {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+.lib-update-batch .lib-batch-cb { flex: none; margin: 0; align-self: center; }
+.lib-update-batch label.lib-batch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 7px 10px 7px 26px;
+  border-top: 1px solid var(--line-2);
+  text-align: left;
+  font-size: 13px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.lib-update-batch label.lib-batch-row.in-part { padding-left: 42px; }
+.lib-update-batch label.lib-batch-row.disabled { cursor: default; opacity: .7; }
+@media (hover: hover) and (pointer: fine) {
+  .lib-update-batch .lib-batch-grouphead:hover { background: color-mix(in srgb, var(--card-2) 70%, var(--pill)); }
+  .lib-update-batch .lib-batch-subhead:hover { background: color-mix(in srgb, var(--card-2) 70%, var(--pill)); }
+  .lib-update-batch label.lib-batch-row:not(.disabled):hover { background: color-mix(in srgb, var(--card-2) 50%, var(--card)); }
+}
+.lib-update-batch .lib-batch-who {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.lib-update-batch .lib-batch-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.lib-update-batch .lib-batch-row .name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: calc(500 + var(--ui-shift, 0));
+  color: var(--fg);
+}
+.lib-update-batch .lib-batch-repo {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--code-font, var(--code));
+  font-size: 11px;
+  color: var(--faint);
+}
+.lib-update-batch .lib-batch-row .sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.lib-update-batch .lib-batch-row > .lib-tag { flex: none; margin-left: 0; }
+.lib-update-batch .lib-batch-empty { padding: 18px 12px; font-size: 12.5px; color: var(--muted); text-align: center; }
+.lib-update-batch .lib-batch-err { color: var(--red); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.lib-update-batch .lib-batch-err:empty { display: none; }
+.lib-update-batch .lib-batch-apply:disabled { opacity: .5; cursor: default; }
+@media (max-width: 760px), (pointer: coarse) and (max-width: 1024px) {
+  body.web .lib-update-batch .lib-batch-bar .lib-updall { min-height: 32px; }
+  body.web .lib-update-batch .lib-batch-search { min-height: 36px; font-size: 16px; }
+}
+@media (max-width: 460px) {
+  .lib-update-batch .lib-batch-grouphead,
+  .lib-update-batch label.lib-batch-row { padding-inline: 8px; }
+  .lib-update-batch .lib-batch-subhead { padding-left: 20px; padding-right: 8px; }
+  .lib-update-batch label.lib-batch-row.in-part { padding-left: 28px; }
+  .lib-update-batch .lib-batch-count { flex-basis: 100%; white-space: normal; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lib-update-batch .lib-batch-fold .chev { transition: none; }
+}

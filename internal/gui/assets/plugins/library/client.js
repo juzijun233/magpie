@@ -10220,8 +10220,8 @@ magpie.plugin("library", (ctx) => {
         const gone = lib.skills.filter(isGone);
         if (gone.length) rh.append(cleanUpButton(gone));
       }
-      // one changed here is updated from its own row, which asks first
-      const stale = lib.skills.filter(updatesPlainly);
+      // one changed here is included too: Round 1 skips it and opens the batch modal
+      const stale = lib.skills.filter(updatesInBatch);
       // a skill added to a folder the user took whole comes in with an
       // update (vizmoe42 on X), and is counted in it
       const autoNew = (lib.newSkills || []).filter((n) => n.auto);
@@ -10916,13 +10916,13 @@ magpie.plugin("library", (ctx) => {
     }
     who.append(sub);
     const tags = el("div", "lib-tags");
-    // one changed here is updated from its own row, which asks first (#1449)
-    const stale = g.skills.filter(updatesPlainly);
+    // one changed here is included too: Round 1 skips it and opens the batch modal
+    const stale = g.skills.filter(updatesInBatch);
     const gone = g.skills.filter((s) => isGone(skillNamed(s.name) || s));
     if (gone.length) tags.append(cleanUpButton(gone.map((s) => skillNamed(s.name) || s)));
     // every update in this group alone: the bar's Update {n} above is the
     // same button, so the heading doesn't say it twice (jtbbtnt54249 on X)
-    const barSame = stale.length === lib.skills.filter(updatesPlainly).length;
+    const barSame = stale.length === lib.skills.filter(updatesInBatch).length;
     if (stale.length && !barSame) {
       const u = button(t("Update {n}", { n: stale.length }), "action lib-updall", async (e, b) => {
         b.classList.add("busy");
@@ -12624,33 +12624,496 @@ magpie.plugin("library", (ctx) => {
       const v = await api(names ? "library/skills/update-some" : "library/skills/update-all", names ? (adds?.length ? { names, new: adds } : { names }) : {});
       take(v);
       const res = v.result || {};
-      const up = res.updated?.length || 0, no = res.unupdated || [], gone = res.gone || [];
-      // skills a folder taken whole added since, taken in with the update
-      const added = res.installed?.length || 0;
-      const addedSaid = added === 1 ? t("1 skill installed") : t("{n} skills installed", { n: added });
-      // one changed here is left as it is (#1449): said apart from those
-      // that couldn't be fetched
-      const isEdited = (p) => lib.skills.some((s) => s.edited && "skill:" + s.name === p.what);
-      const kept = no.filter(isEdited).map((p) => p.what.replace(/^skill:/, "")), failed = no.filter((p) => !isEdited(p));
-      const warned = res.warned?.length ? (await loadCheck())?.heldSaid(res.warned) : "";
-      if (no.length || gone.length || warned) {
-        const parts = [];
-        if (gone.length) parts.push(goneSaid(gone));
-        if (failed.length) {
-          const p = failed[0];
-          parts.push(t("{name} wasn't updated: {error}", { name: p.what.replace(/^skill:/, ""), error: p.error }) + (failed.length > 1 ? " " + t("(and {n} more)", { n: failed.length - 1 }) : ""));
+      const no1 = res.unupdated || [], gone1 = res.gone || [];
+      const warned1 = [...(res.warned || [])];
+      const editedRaw = Array.isArray(res.edited)
+        ? res.edited
+        : no1.filter((p) => p.what?.startsWith("skill:") && lib.skills.some((s) => s.edited && "skill:" + s.name === p.what))
+          .map((p) => p.what.slice("skill:".length));
+      const editedUnique = [...new Set(editedRaw)];
+      const editedSet = new Set(editedUnique);
+      const failed1 = no1.filter((p) => !(p.what?.startsWith("skill:") && editedSet.has(p.what.slice("skill:".length))));
+      const warnedSeen = new Set(warned1.map((h) => h.name));
+      const heldExcluded = new Set();
+      const conflicts = [];
+      for (const name of editedUnique) {
+        const s = lib.skills.find((x) => x.name === name);
+        if (!s || isGone(s)) continue;
+        if (s.check?.held != null) {
+          heldExcluded.add(name);
+          const h = s.check.held.name ? s.check.held : { ...s.check.held, name: s.name };
+          if (!warnedSeen.has(h.name)) {
+            warned1.push(h);
+            warnedSeen.add(h.name);
+          }
+          continue;
         }
-        if (warned) parts.push(warned);
-        if (kept.length) parts.push(t("Kept as you changed them: {names}. Update each from its row to replace your changes.", { names: kept.join(", ") }));
-        if (up) parts.push(t("{n} up to date", { n: up }));
-        if (added) parts.push(addedSaid);
-        status(parts.join(" · "), "warn", 10000);
-      } else if (added) status(addedSaid + (up ? " · " + t("{n} skills up to date", { n: up }) : ""), "ok");
-      else report(res, t("{n} skills up to date", { n: up }));
+        conflicts.push(s);
+      }
+      if (conflicts.length === 0) {
+        const up = res.updated?.length || 0;
+        // skills a folder taken whole added since, taken in with the update
+        const added = res.installed?.length || 0;
+        const addedSaid = added === 1 ? t("1 skill installed") : t("{n} skills installed", { n: added });
+        const kept = editedUnique.filter((name) => !heldExcluded.has(name) && lib.skills.some((s) => s.name === name && !isGone(s)));
+        const warned = warned1.length ? (await loadCheck())?.heldSaid(warned1) : "";
+        if (failed1.length || kept.length || gone1.length || warned) {
+          const parts = [];
+          if (gone1.length) parts.push(goneSaid(gone1));
+          if (failed1.length) {
+            const p = failed1[0];
+            parts.push(t("{name} wasn't updated: {error}", { name: p.what.replace(/^skill:/, ""), error: p.error }) + (failed1.length > 1 ? " " + t("(and {n} more)", { n: failed1.length - 1 }) : ""));
+          }
+          if (warned) parts.push(warned);
+          if (kept.length) parts.push(t("Kept as you changed them: {names}. Update each from its row to replace your changes.", { names: kept.join(", ") }));
+          if (up) parts.push(t("{n} up to date", { n: up }));
+          if (added) parts.push(addedSaid);
+          status(parts.join(" · "), "warn", 10000);
+        } else if (added) status(addedSaid + (up ? " · " + t("{n} skills up to date", { n: up }) : ""), "ok");
+        else report(res, t("{n} skills up to date", { n: up }));
+        render();
+        return;
+      }
+      const round1 = {
+        updated: res.updated || [],
+        installed: res.installed || [],
+        gone: gone1,
+        warned: warned1,
+        failed: failed1,
+        problems: res.problems || [],
+      };
       render();
+      confirmUpdateEditedBatch(conflicts, round1);
     } catch (e) {
       status(e.message, "err", 6000);
     }
+  }
+
+  async function reportBatchUpdate(r1, r2, keptCount) {
+    const gone = [...new Set([...(r1.gone || []), ...(r2?.gone || [])])];
+    const warnedList = [], seenWarn = new Set();
+    for (const h of [...(r1.warned || []), ...(r2?.warned || [])]) {
+      if (h?.name && seenWarn.has(h.name)) continue;
+      if (h?.name) seenWarn.add(h.name);
+      warnedList.push(h);
+    }
+    const r2EditedSet = new Set(r2?.edited || []);
+    const r2Failed = (r2?.unupdated || []).filter((p) => !(p.what?.startsWith("skill:") && r2EditedSet.has(p.what.slice("skill:".length))));
+    const failed = [...(r1.failed || []), ...r2Failed];
+    const warned = warnedList.length ? (await loadCheck())?.heldSaid(warnedList) : "";
+    const up = r1.updated?.length || 0;
+    const replaced = r2?.updated?.length || 0;
+    const added = r1.installed?.length || 0;
+    const parts = [];
+    if (gone.length) parts.push(goneSaid(gone));
+    if (failed.length) {
+      const p = failed[0];
+      parts.push(t("{name} wasn't updated: {error}", { name: p.what.replace(/^skill:/, ""), error: p.error }) + (failed.length > 1 ? " " + t("(and {n} more)", { n: failed.length - 1 }) : ""));
+    }
+    if (warned) parts.push(warned);
+    if (keptCount > 0) parts.push(t("Kept {n} changed locally", { n: keptCount }));
+    if (up) parts.push(t("{n} up to date", { n: up }));
+    if (replaced) parts.push(replaced === 1 ? t("1 replaced from upstream (backup kept)") : t("{n} replaced from upstream (backup kept)", { n: replaced }));
+    if (added) parts.push(added === 1 ? t("1 skill installed") : t("{n} skills installed", { n: added }));
+    const isWarn = gone.length > 0 || failed.length > 0 || !!warned || keptCount > 0;
+    if (parts.length) {
+      const problems = [...(r1.problems || []), ...(r2?.problems || [])];
+      if (!isWarn && written(problems).length) report({ problems }, parts.join(" · "));
+      else if (isWarn) status(parts.join(" · "), "warn", 10000);
+      else status(parts.join(" · "), "ok");
+    } else {
+      report(r2 || r1, t("{n} skills up to date", { n: 0 }));
+    }
+  }
+
+  function confirmUpdateEditedBatch(conflicts, round1) {
+    const ed = el("div", "editor lib-editor lib-update-batch");
+    const head = el("div", "ehead");
+    head.append(glyph(GLYPH.up), el("b", "", conflicts.length === 1 ? t("1 skill changed here") : t("{n} skills changed here", { n: conflicts.length })));
+    ed.append(head);
+
+    const r1Parts = [];
+    if (round1.updated.length) r1Parts.push(t("{n} up to date", { n: round1.updated.length }));
+    if (round1.installed.length) r1Parts.push(round1.installed.length === 1 ? t("1 skill installed") : t("{n} skills installed", { n: round1.installed.length }));
+    if (round1.gone.length) r1Parts.push(goneSaid(round1.gone));
+    if (round1.failed.length) {
+      const p = round1.failed[0];
+      r1Parts.push(t("{name} wasn't updated: {error}", { name: p.what.replace(/^skill:/, ""), error: p.error }) + (round1.failed.length > 1 ? " " + t("(and {n} more)", { n: round1.failed.length - 1 }) : ""));
+    }
+    const leadText = t("The others were updated where possible. Choose which local changes to replace with upstream versions. Your versions are kept in magpie's backups.");
+    const lead = el("p", "lib-confirm", r1Parts.length ? r1Parts.join(" · ") + " · " + leadText : leadText);
+    if (round1.warned.length) {
+      withCheck((k) => {
+        const w = k.heldSaid(round1.warned);
+        if (!w || !lead.isConnected) return;
+        lead.textContent = [...r1Parts, w].join(" · ") + " · " + leadText;
+      });
+    }
+    ed.append(lead);
+
+    const search = el("input", "lib-filter lib-batch-search");
+    search.type = "search";
+    search.placeholder = t("Search edited skills");
+    search.spellcheck = false;
+    search.autocomplete = "off";
+    ed.append(search);
+
+    const picked = new Set();
+    const openGroups = new Set();
+    const openParts = new Set();
+    let query = "";
+    let submitting = false;
+
+    // Build the hierarchical tree once from source/category groups regardless of main-list sort.
+    const conflictByName = new Map(conflicts.map((s) => [s.name, s]));
+    const matched = new Set();
+    const tree = [];
+    const makeEntry = (s, g, p) => {
+      const hay = [
+        s.name,
+        s.note || "",
+        s.description || "",
+        skillAboutOf(s.description),
+        s.bundle || "",
+        skillRepo(s),
+        g.mine || "",
+        g.repo || "",
+        g.key === "local" ? t("On this computer") : "",
+        p?.label || "",
+      ].join(" ").toLowerCase();
+      return { s, hay };
+    };
+    for (const g of skillGroups(true)) {
+      const skills = g.skills.map((s) => conflictByName.get(s.name)).filter(Boolean);
+      if (!skills.length) continue;
+      const parts = g.parts
+        ? g.parts.map((p) => {
+          const ps = p.skills.map((s) => conflictByName.get(s.name)).filter(Boolean);
+          return ps.length ? { key: p.key, mono: p.mono, label: p.label, entries: ps.map((s) => makeEntry(s, g, p)) } : null;
+        }).filter(Boolean)
+        : null;
+      const entries = parts ? parts.flatMap((p) => p.entries) : skills.map((s) => makeEntry(s, g, null));
+      for (const item of entries) matched.add(item.s.name);
+      const title = g.mine || repoLabel(g.repo) || t("On this computer");
+      openGroups.add(g.key);
+      if (parts) for (const p of parts) openParts.add(g.key + "\n" + p.key);
+      tree.push({ key: g.key, g, title, parts, entries });
+    }
+    const leftovers = conflicts.filter((s) => !matched.has(s.name));
+    if (leftovers.length) {
+      const fg = { key: "others", repo: "", mine: t("Others") };
+      const entries = leftovers.map((s) => makeEntry(s, fg, null));
+      openGroups.add(fg.key);
+      tree.push({ key: fg.key, g: fg, title: fg.mine, parts: null, entries });
+    }
+
+    let shownNames = [];
+    let groupCbs = []; // { cb, names }
+    let rowCbs = [];   // { cb, row, name }
+    let foldBtns = [];
+
+    const paintTri = (cb, names) => {
+      const sel = names.filter((n) => picked.has(n)).length;
+      cb.checked = names.length > 0 && sel === names.length;
+      cb.indeterminate = sel > 0 && sel < names.length;
+    };
+
+    const toolbar = el("div", "lib-batch-bar");
+    const btnAll = button(t("Select all"), "lib-updall lib-batch-all", () => {
+      if (submitting || !shownNames.length) return;
+      for (const n of shownNames) picked.add(n);
+      syncControls();
+    });
+    const btnInvert = button(t("Invert selection"), "lib-updall lib-batch-invert", () => {
+      if (submitting || !shownNames.length) return;
+      for (const n of shownNames) {
+        if (picked.has(n)) picked.delete(n);
+        else picked.add(n);
+      }
+      syncControls();
+    });
+    const btnClear = button(t("Clear"), "lib-updall lib-batch-clear", () => {
+      if (submitting || !picked.size) return;
+      picked.clear();
+      syncControls();
+    });
+    const countEl = el("span", "lib-batch-count");
+    toolbar.append(btnAll, btnInvert, btnClear, el("span", "grow"), countEl);
+    ed.append(toolbar);
+
+    const listBox = el("div", "lib-batch-list");
+    ed.append(listBox);
+
+    const err = el("div", "lib-batch-err");
+    err.setAttribute("role", "alert");
+    ed.append(err);
+
+    const bar = el("div", "bar");
+    const btnSkip = button(t("Skip"), "lib-batch-skip", () => closeLibModal());
+    const btnApply = button(t("Apply"), "primary lib-batch-apply", () => submit());
+    bar.append(el("span", "grow"), btnSkip, btnApply);
+    ed.append(bar);
+
+    const syncControls = () => {
+      for (const item of groupCbs) {
+        item.cb.disabled = submitting;
+        paintTri(item.cb, item.names);
+      }
+      for (const item of rowCbs) {
+        item.cb.disabled = submitting;
+        item.cb.checked = picked.has(item.name);
+        item.row.classList.toggle("disabled", submitting);
+      }
+      for (const b of foldBtns) b.disabled = submitting;
+      search.disabled = submitting;
+      btnAll.disabled = submitting || shownNames.length === 0 || shownNames.every((n) => picked.has(n));
+      btnInvert.disabled = submitting || shownNames.length === 0;
+      btnClear.disabled = submitting || picked.size === 0;
+      btnSkip.disabled = submitting;
+      btnApply.disabled = submitting || picked.size === 0;
+      btnApply.textContent = picked.size ? t("Apply ({n})", { n: picked.size }) : t("Apply");
+      countEl.textContent = query
+        ? t("Showing {shown} / {total} · Selected {selected}", { shown: shownNames.length, total: conflicts.length, selected: picked.size })
+        : t("Selected {selected} / {total}", { selected: picked.size, total: conflicts.length });
+    };
+
+    const toggleNames = (names) => {
+      if (submitting || !names.length) return;
+      const every = names.every((n) => picked.has(n));
+      for (const n of names) {
+        if (every) picked.delete(n);
+        else picked.add(n);
+      }
+      syncControls();
+    };
+
+    const statusTag = (s) => {
+      const c = s.check;
+      if (c?.status === "update") return tag(t("Update available"), "lib-new", checkLine(c));
+      if (c?.status === "current") return tag(t("Up to date"), "", checkLine(c));
+      if (c?.status === "unknown") return tag(t("Not checked"), "lib-unchecked", checkError(c));
+      return tag(t("Not checked yet"), "lib-unchecked");
+    };
+
+    const buildRow = (s, g, inPart) => {
+      const row = el("label", "lib-batch-row" + (inPart ? " in-part" : "") + (submitting ? " disabled" : ""));
+      const cb = el("input", "lib-batch-cb");
+      cb.type = "checkbox";
+      cb.checked = picked.has(s.name);
+      cb.disabled = submitting;
+      cb.onchange = () => {
+        if (submitting) return;
+        if (cb.checked) picked.add(s.name);
+        else picked.delete(s.name);
+        syncControls();
+      };
+      const who = el("span", "lib-batch-who");
+      const top = el("span", "lib-batch-top");
+      const nameEl = el("span", "name", s.name);
+      nameEl.title = s.name;
+      top.append(nameEl);
+      if (g.mine) {
+        const repo = skillRepo(s);
+        if (repo) {
+          const repoEl = el("span", "lib-batch-repo mono", repoLabel(repo));
+          repoEl.title = repo;
+          top.append(repoEl);
+        }
+      }
+      who.append(top);
+      const desc = skillAboutOf(s.description) || s.description || s.note || "";
+      if (desc) {
+        const sub = el("span", "sub", desc);
+        sub.title = desc;
+        who.append(sub);
+      }
+      row.append(cb, who, statusTag(s));
+      rowCbs.push({ cb, row, name: s.name });
+      return row;
+    };
+
+    const buildHead = (cls, isOpen, label, mono, visCount, totalCount, visNames, foldKey, onFold) => {
+      const hd = el("div", cls + (isOpen ? " open" : ""));
+      const cb = el("input", "lib-batch-cb");
+      cb.type = "checkbox";
+      cb.setAttribute("aria-label", label);
+      cb.disabled = submitting;
+      cb.onclick = (e) => {
+        e.stopPropagation();
+        toggleNames(visNames);
+      };
+      paintTri(cb, visNames);
+      groupCbs.push({ cb, names: visNames });
+
+      const foldBtn = el("button", "lib-batch-fold");
+      foldBtn.type = "button";
+      foldBtn.dataset.batchFold = foldKey;
+      foldBtn.disabled = submitting;
+      foldBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      foldBtn.title = isOpen ? t("Hide its skills") : t("Show its skills");
+      const chev = el("span", "chev");
+      chev.append(svg(CHEV_R, 11, 1.7));
+      const titleEl = el("span", "name" + (mono ? " mono" : ""), label);
+      titleEl.title = label;
+      const cnt = el("span", "lib-batch-gcount", query ? `${visCount} / ${totalCount}` : String(totalCount));
+      foldBtn.append(chev, titleEl, cnt);
+      foldBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (submitting) return;
+        onFold();
+        redrawList(foldKey);
+      };
+      foldBtns.push(foldBtn);
+      hd.append(cb, foldBtn);
+      return hd;
+    };
+
+    const matchEntry = (item) => !query || item.hay.includes(query);
+
+    const redrawList = (restoreFoldKey = "") => {
+      const prevScroll = listBox.scrollTop;
+      const frag = document.createDocumentFragment();
+      shownNames = [];
+      groupCbs = [];
+      rowCbs = [];
+      foldBtns = [];
+
+      for (const group of tree) {
+        const visEntries = group.entries.filter(matchEntry);
+        if (!visEntries.length) continue;
+        const visNames = visEntries.map((item) => item.s.name);
+        shownNames.push(...visNames);
+
+        const groupWrap = el("div", "lib-batch-group");
+        const isOpen = openGroups.has(group.key);
+        groupWrap.append(buildHead(
+          "lib-batch-grouphead",
+          isOpen,
+          group.title,
+          !!group.g.repo,
+          visEntries.length,
+          group.entries.length,
+          visNames,
+          "g:" + group.key,
+          () => {
+            if (openGroups.has(group.key)) openGroups.delete(group.key);
+            else openGroups.add(group.key);
+          }
+        ));
+
+        if (isOpen) {
+          if (group.parts) {
+            for (const part of group.parts) {
+              const pVis = part.entries.filter(matchEntry);
+              if (!pVis.length) continue;
+              const pKey = group.key + "\n" + part.key;
+              const pOpen = openParts.has(pKey);
+              const pNames = pVis.map((item) => item.s.name);
+              groupWrap.append(buildHead(
+                "lib-batch-subhead",
+                pOpen,
+                part.label,
+                !!(part.mono && part.key),
+                pVis.length,
+                part.entries.length,
+                pNames,
+                "p:" + pKey,
+                () => {
+                  if (openParts.has(pKey)) openParts.delete(pKey);
+                  else openParts.add(pKey);
+                }
+              ));
+              if (pOpen) {
+                for (const item of pVis) groupWrap.append(buildRow(item.s, group.g, true));
+              }
+            }
+          } else {
+            for (const item of visEntries) groupWrap.append(buildRow(item.s, group.g, false));
+          }
+        }
+        frag.append(groupWrap);
+      }
+
+      if (!shownNames.length) {
+        frag.append(el("div", "lib-batch-empty", t("Nothing matches this search.")));
+      }
+      listBox.replaceChildren(frag);
+      listBox.scrollTop = prevScroll;
+      syncControls();
+      if (restoreFoldKey) {
+        const nextFold = foldBtns.find((b) => b.dataset.batchFold === restoreFoldKey);
+        nextFold?.focus(NO_SCROLL);
+      }
+    };
+
+    search.oninput = () => {
+      query = search.value.trim().toLowerCase();
+      if (query) {
+        for (const group of tree) {
+          if (!group.entries.some(matchEntry)) continue;
+          openGroups.add(group.key);
+          if (group.parts) {
+            for (const part of group.parts) {
+              if (part.entries.some(matchEntry)) openParts.add(group.key + "\n" + part.key);
+            }
+          }
+        }
+      }
+      redrawList();
+    };
+    search.onkeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); }
+    };
+
+    const submit = async () => {
+      if (submitting || !picked.size) return;
+      submitting = true;
+      err.textContent = "";
+      ed.setAttribute("aria-busy", "true");
+      btnApply.setAttribute("aria-busy", "true");
+      syncControls();
+      const names = [...picked];
+      try {
+        const v = await api("library/skills/update-some", { names, replace: true });
+        take(v);
+        const res2 = v.result || {};
+        const keptCount = conflicts.length - names.length + (res2.edited?.length || 0);
+        submitting = false;
+        ed.removeAttribute("aria-busy");
+        btnApply.removeAttribute("aria-busy");
+        closeLibModal(true);
+        render();
+        await reportBatchUpdate(round1, res2, keptCount);
+      } catch (e) {
+        submitting = false;
+        ed.removeAttribute("aria-busy");
+        btnApply.removeAttribute("aria-busy");
+        err.textContent = e.message || String(e);
+        syncControls();
+      }
+    };
+
+    redrawList();
+    modal = {
+      dirty: () => false,
+      busy: () => submitting,
+      save: () => {},
+      onEscape: (e) => {
+        if (e.isComposing || e.keyCode === 229) return true;
+        if (submitting) { e.preventDefault(); e.stopImmediatePropagation(); return true; }
+        if (search.value) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          search.value = "";
+          query = "";
+          redrawList();
+          return true;
+        }
+        return false;
+      },
+      onClose: () => { reportBatchUpdate(round1, null, conflicts.length); },
+    };
+    openLib(ed);
   }
 
   // The new skills found in the agents taken over at once (newFoundPart):
@@ -14056,9 +14519,9 @@ magpie.plugin("library", (ctx) => {
   // it out by itself; Clean up takes out every such skill of a group at
   // once, asking first, and a row's Remove takes out one.
   const isGone = (s) => !!s.gone || s.check?.status === "gone";
-  // whether its update is made without a word: not one changed here, nor
-  // one whose update has new warnings, which are updated from their rows
-  const updatesPlainly = (s) => s.check?.status === "update" && !s.edited && !s.check.held && !isGone(s);
+  // whether its update is included in a batch update: skills with new
+  // warnings and removed ones stay out; edited ones go to the batch modal
+  const updatesInBatch = (s) => s.check?.status === "update" && !s.check.held && !isGone(s);
   function goneSaid(names) {
     return names.length === 1 ? t("{name} was removed from its source", { name: names[0] })
       : t("{n} skills were removed from their sources: {names}", { n: names.length, names: names.join(", ") });
@@ -16156,9 +16619,12 @@ magpie.plugin("library", (ctx) => {
     if (replacing) markModalSaved();
   }
   async function closeLibModal(saved = false) {
+    if (saved !== true && modal?.busy?.()) return false;
     if (saved !== true && (modal?.dirty?.() ?? modalFormDirty()) && !(await confirmDiscard())) return false;
+    const onClose = saved !== true ? modal?.onClose : null;
     modal = null;
     closeModal().then(() => { if (!modal) $("#modal").classList.remove("lib"); });
+    onClose?.();
     return true;
   }
   // Back to the window, the library is read again — it may have changed
@@ -16240,7 +16706,10 @@ magpie.plugin("library", (ctx) => {
         if (modal && modalBackdrop(e)) { e.stopImmediatePropagation(); closeLibModal(); }
       }, true);
       document.addEventListener("keydown", (e) => {
-        if (!confirmationPending && modal && e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); closeLibModal(); }
+        if (!confirmationPending && modal && e.key === "Escape") {
+          if (modal.onEscape?.(e)) return;
+          e.preventDefault(); e.stopImmediatePropagation(); closeLibModal();
+        }
       }, true);
       // leaving the page with the shared text not saved asks first
       window.addEventListener("beforeunload", (e) => { if (lib && (dirty() || memDirty())) e.preventDefault(); });
