@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -30,8 +31,22 @@ func setupGitSkillSandbox(t *testing.T, files map[string]string) (string, string
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(realGit, filepath.Join(bin, filepath.Base(realGit))); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "windows" {
+		// Use a .cmd shim instead of a symlink so unprivileged Windows users
+		// without Developer Mode can run the test with only git on PATH.
+		escaped := strings.ReplaceAll(realGit, "%", "%%")
+		runLine := `"` + escaped + `" %*`
+		if ext := strings.ToLower(filepath.Ext(realGit)); ext == ".cmd" || ext == ".bat" {
+			runLine = "call " + runLine
+		}
+		shim := "@echo off\r\nif exist \"%SystemRoot%\\System32\\chcp.com\" \"%SystemRoot%\\System32\\chcp.com\" 65001 >nul 2>nul\r\n" + runLine + "\r\n"
+		if err := os.WriteFile(filepath.Join(bin, "git.cmd"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.Symlink(realGit, filepath.Join(bin, filepath.Base(realGit))); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", bin)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
