@@ -911,18 +911,59 @@ for (const engine of ENGINES) {
       await assertHeadTri(subHead("org/repo1"), { checked: false, indeterminate: true, disabled: false });
       await assertHeadTri(groupHead("org"), { checked: false, indeterminate: true, disabled: false });
 
-      // Clear clears EVERYTHING including hidden items
+      // Partial-match search ("r1-2"): badges strictly distinguish visCount from totalCount
+      // before and after collapsing, and Clear removes hidden selections (pack-one, r1-0).
+      await search.fill("r1-2");
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 1);
+      assert.equal(await rowOf("pack-one").count(), 0);
+      assert.equal(await rowOf("r1-0").count(), 0);
+      assert.equal((await count.textContent()).trim(), `Showing 1 / ${total} · Selected 2`);
+      assert.equal((await groupHead("org").locator(".lib-batch-gcount").textContent()).trim(), "1 / 9");
+      assert.equal((await subHead("org/repo1").locator(".lib-batch-gcount").textContent()).trim(), "1 / 5");
+
+      // Collapse matched sub-part org/repo1 under partial-match search "r1-2"
+      await subHead("org/repo1").locator(".lib-batch-fold").click();
+      assert.equal(await subHead("org/repo1").locator(".lib-batch-fold").getAttribute("aria-expanded"), "false");
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 0);
+      await assertHeadTri(subHead("org/repo1"), { checked: false, indeterminate: false, disabled: true });
+      await assertHeadTri(groupHead("org"), { checked: false, indeterminate: false, disabled: true });
+      assert.equal(await btnAll.isDisabled(), true);
+      assert.equal(await btnInvert.isDisabled(), true);
+      assert.equal((await count.textContent()).trim(), `Showing 1 / ${total} · Selected 2`);
+      assert.equal((await groupHead("org").locator(".lib-batch-gcount").textContent()).trim(), "1 / 9");
+      assert.equal((await subHead("org/repo1").locator(".lib-batch-gcount").textContent()).trim(), "1 / 5");
+
+      // Collapse matched group org under partial-match search "r1-2"
+      await groupHead("org").locator(".lib-batch-fold").click();
+      assert.equal(await groupHead("org").locator(".lib-batch-fold").getAttribute("aria-expanded"), "false");
+      assert.equal(await batch.locator("label.lib-batch-row").count(), 0);
+      await assertHeadTri(groupHead("org"), { checked: false, indeterminate: false, disabled: true });
+      assert.equal(await btnAll.isDisabled(), true);
+      assert.equal(await btnInvert.isDisabled(), true);
+      assert.equal((await count.textContent()).trim(), `Showing 1 / ${total} · Selected 2`);
+      assert.equal((await groupHead("org").locator(".lib-batch-gcount").textContent()).trim(), "1 / 9");
+
+      // Clear clears EVERYTHING including hidden items (pack-one & r1-0 are not in the DOM)
+      assert.equal(await rowOf("pack-one").count(), 0);
+      assert.equal(await rowOf("r1-0").count(), 0);
       await btnClear.click();
-      assert.equal((await count.textContent()).trim(), `Showing 11 / ${total} · Selected 0`);
+      assert.equal((await count.textContent()).trim(), `Showing 1 / ${total} · Selected 0`);
       assert.equal(await btnClear.isDisabled(), true);
       assert.equal(await btnApply.isDisabled(), true);
+      assert.equal((await groupHead("org").locator(".lib-batch-gcount").textContent()).trim(), "1 / 9");
 
-      // First Esc clears non-empty search without closing modal; second Esc closes modal
+      // First Esc clears non-empty search without closing modal; re-expanding confirms hidden items were cleared
       await search.focus();
       await page.keyboard.press("Escape");
       assert.equal(await search.inputValue(), "");
       assert.equal(await batch.isVisible(), true, "first Esc clears search only");
       assert.equal((await count.textContent()).trim(), `Selected 0 / ${total}`);
+      await groupHead("org").locator(".lib-batch-fold").click();
+      await subHead("org/repo1").locator(".lib-batch-fold").click();
+      assert.equal(await batch.locator("label.lib-batch-row").count(), total);
+      await assertRowState(rowOf("pack-one"), { checked: false, disabled: false });
+      await assertRowState(rowOf("r1-0"), { checked: false, disabled: false });
+      assert.equal(await batch.locator("label.lib-batch-row .lib-batch-cb:checked").count(), 0);
 
       await page.keyboard.press("Escape");
       await batch.waitFor({ state: "detached" });
