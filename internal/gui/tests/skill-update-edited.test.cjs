@@ -5,9 +5,10 @@
 // once, and says only what there is to update. A skill changed here since it
 // was fetched from GitHub carries "Changed here"; its row's Update asks in
 // the page before it replaces the change (Keep mine sends nothing, Update
-// sends replace), and "Update N" leaves it out. A click never scrolls. In
-// English and Chinese, in Chromium and WebKit, wide and narrow. No backend:
-// the API is faked here.
+// sends replace), and "Update N" includes it, leaving it for the batch modal
+// where Skip leaves it untouched. A click never scrolls. In English and
+// Chinese, in Chromium and WebKit, wide and narrow. No backend: the API is
+// faked here.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -44,7 +45,9 @@ function server(lang, posts, st) {
       const what = url.pathname.split("/").pop();
       posts.push({ what, body: req.postDataJSON() });
       if (what === "check") st.checked = true;
-      const result = what === "update-some" ? { updated: ["docx"], changed: [] } : { changed: ["claude"] };
+      const result = what === "update-some"
+        ? { updated: ["docx"], edited: ["pdf"], unupdated: [{ what: "skill:pdf", error: "locally changed" }], changed: [] }
+        : { changed: ["claude"] };
       return route.fulfill({ json: { ...lib(st), result } });
     }
     if (url.pathname === "/api/plugins") return route.fulfill({ json: { plugins: [] } });
@@ -70,8 +73,8 @@ const press = async (page, loc) => {
 const scrolls = (page) => page.evaluate(() => [...document.querySelectorAll("*")].filter((e) => e.scrollTop).map((e) => (e.id || e.className) + ":" + e.scrollTop).concat("doc:" + document.scrollingElement.scrollTop).join(" "));
 
 const words = {
-  en: { said: "2 skills have updates", edited: "Changed here", updN: "Update 1", head: "Replace your changes to pdf?", keep: "Keep mine", update: "Update", done: "pdf is up to date; your version is in the backups", tip: "You changed it since it was fetched from GitHub. Updating asks before it replaces your changes." },
-  zh: { said: "2 个技能有更新", edited: "本地已改动", updN: "更新 1 个", head: "用 GitHub 的版本替换你对 pdf 的改动？", keep: "保留我的", update: "更新", done: "pdf 已是最新，你的版本已存入备份", tip: "从 GitHub 获取后你在本地改动过它。更新前会先询问，不会直接覆盖你的改动。" },
+  en: { said: "2 skills have updates", edited: "Changed here", updN: "Update 2", head: "Replace your changes to pdf?", keep: "Keep mine", update: "Update", done: "pdf is up to date; your version is in the backups", batchHead: "1 skill changed here", skip: "Skip", kept: "Kept 1 changed locally", up: "1 up to date", tip: "You changed it since it was fetched from GitHub. Updating asks before it replaces your changes." },
+  zh: { said: "2 个技能有更新", edited: "本地已改动", updN: "更新 2 个", head: "用 GitHub 的版本替换你对 pdf 的改动？", keep: "保留我的", update: "更新", done: "pdf 已是最新，你的版本已存入备份", batchHead: "1 个技能本地已改动", skip: "跳过", kept: "已保留 1 个本地改动", up: "1 个已是最新", tip: "从 GitHub 获取后你在本地改动过它。更新前会先询问，不会直接覆盖你的改动。" },
 };
 
 const shots = process.env.ARTIFACT_DIR;
@@ -91,9 +94,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const ctx = await browser.newContext({ viewport: { width, height: 1100 } });
         await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
+        const dialogs = [];
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
+        page.on("dialog", async (d) => { dialogs.push(d.message()); await d.dismiss(); });
         await page.route("**/*", server(lang, posts, st));
         await page.goto("http://magpie.test/");
         await page.locator('button[data-view="library"]').click();
@@ -109,9 +114,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal((await tag.textContent()).trim(), w.edited);
         assert.equal(await tag.getAttribute("title"), w.tip);
         assert.equal(await v.locator(".lib-skill .lib-tag.lib-edited").count(), 1, "only pdf was changed here");
-        // Update N is for docx alone: pdf asks from its own row
+        // Update N counts both pdf and docx; Round 1 leaves pdf for the batch modal
         const updN = v.locator(".row-head button.lib-updall", { hasText: w.updN });
-        assert.equal(await updN.count(), 1, "Update N counts pdf");
+        assert.equal(await updN.count(), 1, "Update N counts pdf and docx");
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no sideways scroll");
 
         if (shots) await page.screenshot({ path: path.join(shots, `skill-edited-${engine}-${lang}-${width}.png`) });
@@ -140,8 +145,27 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal((await page.locator("#status").textContent()).trim(), w.done);
 
         await press(page, updN);
-        await page.waitForTimeout(300);
-        assert.deepEqual(posts[2], { what: "update-some", body: { names: ["docx"] } });
+        const batch = page.locator(".lib-update-batch");
+        await batch.waitFor();
+        assert.deepEqual(posts[2], { what: "update-some", body: { names: ["pdf", "docx"] } });
+        assert.equal((await batch.locator(".ehead b").textContent()).trim(), w.batchHead);
+        assert.equal(await batch.locator("label.lib-batch-row .name", { hasText: /^pdf$/ }).count(), 1);
+        for (const b of await batch.locator(".bar button").all()) {
+          const box = await b.boundingBox();
+          assert(box && box.x >= 0 && box.x + box.width <= width, `a button out of view: ${JSON.stringify(box)}`);
+        }
+        await press(page, batch.locator(".bar button", { hasText: w.skip }));
+        await batch.waitFor({ state: "detached" });
+        assert.equal(posts.length, 3, "Skip sends no second update-some");
+        assert.equal(await page.locator("#modal").isHidden(), true, "Skip closes without a discard dialog");
+        assert.deepEqual(dialogs, [], "no unexpected browser dialogs");
+        await page.waitForFunction(
+          ([kept, up]) => {
+            const s = document.querySelector("#status")?.textContent || "";
+            return s.includes(kept) && s.includes(up);
+          },
+          [w.kept, w.up],
+        );
         await ctx.close();
       });
     }
