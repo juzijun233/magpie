@@ -27,6 +27,10 @@ type Result struct {
 	// fetched again and the ones that couldn't be (What is skill:<name>)
 	Updated   []string  `json:"updated,omitempty"`
 	Unupdated []Problem `json:"unupdated,omitempty"`
+	// Edited are, for an update of skills, the ones changed here since
+	// they were fetched and left as they are (skill_changed.go); they
+	// are also listed in Unupdated for callers that read only that.
+	Edited []string `json:"edited,omitempty"`
 	// Current is, for an update of one skill or of plugins, those whose
 	// fetched files are the ones they already had
 	Current []string `json:"current,omitempty"`

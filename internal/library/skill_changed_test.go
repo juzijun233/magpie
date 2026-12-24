@@ -1,6 +1,7 @@
 package library
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -307,5 +309,233 @@ func TestUpdateSkillSaysWhenNothingChanged(t *testing.T) {
 	}
 	if res := ok(t)(UpdateSkill("pdf", false)); !slices.Equal(res.Current, []string{"pdf"}) {
 		t.Errorf("updated again: current %v", res.Current)
+	}
+}
+
+func fakeCountedSkillTarball(t *testing.T, repos map[string]map[string]string) (*sync.Mutex, map[string]int, map[string]bool) {
+	t.Helper()
+	var fmu sync.Mutex
+	hits := map[string]int{}
+	failRepo := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		repo := strings.TrimPrefix(r.URL.Path, "/")
+		if i := strings.IndexByte(repo, '/'); i >= 0 {
+			// paths are /<owner>/<repo>/<ref>
+			parts := strings.Split(repo, "/")
+			if len(parts) >= 2 {
+				repo = parts[0] + "/" + parts[1]
+			}
+		}
+		fmu.Lock()
+		hits[repo]++
+		bad := failRepo[repo]
+		src := repos[repo]
+		copied := make(map[string]string, len(src))
+		for k, v := range src {
+			copied[k] = v
+		}
+		fmu.Unlock()
+		if bad {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte("boom"))
+			return
+		}
+		w.Write(tarball(t, copied))
+	}))
+	t.Cleanup(srv.Close)
+	old := tarballURL
+	tarballURL = func(repo, ref string) string { return srv.URL + "/" + repo + "/" + ref }
+	t.Cleanup(func() { tarballURL = old })
+	return &fmu, hits, failRepo
+}
+
+func TestUpdateReportsEditedSkills(t *testing.T) {
+	sandbox(t)
+	repos := map[string]map[string]string{
+		"owner/repo": {
+			"skills/zeta/SKILL.md":  "---\nname: zeta\ndescription: Zeta one\n---\n",
+			"skills/zeta/forms.md":  "zeta one",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha one\n---\n",
+			"skills/alpha/forms.md": "alpha one",
+			"skills/docx/SKILL.md":  "---\nname: docx\ndescription: Word one\n---\n",
+			"skills/docx/forms.md":  "docx one",
+			"skills/gone/SKILL.md":  "---\nname: gone\ndescription: Gone one\n---\n",
+		},
+		"owner/bad": {
+			"skills/bad/SKILL.md": "---\nname: bad\ndescription: Bad one\n---\n",
+		},
+	}
+	fmu, _, failRepo := fakeCountedSkillTarball(t, repos)
+	ok(t)(InstallSkills("owner/repo", []string{"skills/zeta", "skills/alpha", "skills/docx", "skills/gone"}, []string{"claude"}))
+	ok(t)(InstallSkills("owner/bad", []string{"skills/bad"}, []string{"claude"}))
+
+	write(t, filepath.Join(skillDir("zeta"), "forms.md"), "my zeta")
+	write(t, filepath.Join(skillDir("alpha"), "forms.md"), "my alpha")
+
+	fmu.Lock()
+	repos["owner/repo"]["skills/zeta/forms.md"] = "zeta two"
+	repos["owner/repo"]["skills/alpha/forms.md"] = "alpha two"
+	repos["owner/repo"]["skills/docx/forms.md"] = "docx two"
+	delete(repos["owner/repo"], "skills/gone/SKILL.md")
+	failRepo["owner/bad"] = true
+	fmu.Unlock()
+
+	res := ok(t)(UpdateSkills())
+	if !slices.Equal(res.Edited, []string{"alpha", "zeta"}) {
+		t.Errorf("UpdateSkills edited = %v, want [alpha zeta]", res.Edited)
+	}
+	if !slices.Equal(res.Updated, []string{"docx"}) {
+		t.Errorf("UpdateSkills updated = %v, want [docx]", res.Updated)
+	}
+	if !slices.Equal(res.Gone, []string{"gone"}) {
+		t.Errorf("UpdateSkills gone = %v, want [gone]", res.Gone)
+	}
+	for _, want := range []string{"skill:alpha", "skill:bad", "skill:zeta"} {
+		if !slices.ContainsFunc(res.Unupdated, func(p Problem) bool { return p.What == want }) {
+			t.Errorf("UpdateSkills unupdated %+v missing %s", res.Unupdated, want)
+		}
+	}
+	if slices.ContainsFunc(res.Unupdated, func(p Problem) bool { return p.What == "skill:docx" || p.What == "skill:gone" }) {
+		t.Errorf("UpdateSkills unupdated %+v unexpectedly includes docx or gone", res.Unupdated)
+	}
+
+	some := ok(t)(UpdateSomeSkills([]string{"zeta", "alpha", "docx"}))
+	if !slices.Equal(some.Edited, []string{"alpha", "zeta"}) {
+		t.Errorf("UpdateSomeSkills edited = %v, want [alpha zeta]", some.Edited)
+	}
+	if !slices.Equal(some.Updated, []string{"docx"}) {
+		t.Errorf("UpdateSomeSkills updated = %v, want [docx]", some.Updated)
+	}
+	if len(some.Unupdated) != 2 {
+		t.Errorf("UpdateSomeSkills unupdated = %+v, want alpha and zeta", some.Unupdated)
+	}
+
+	clean := ok(t)(UpdateSomeSkills([]string{"docx"}))
+	if len(clean.Edited) != 0 {
+		t.Errorf("clean UpdateSomeSkills edited = %v, want empty", clean.Edited)
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"edited"`) {
+		t.Errorf("clean UpdateSomeSkills JSON included edited: %s", raw)
+	}
+}
+
+func TestUpdateSomeSkillsReplacing(t *testing.T) {
+	if _, err := UpdateSomeSkillsReplacing(nil); err == nil || !strings.Contains(err.Error(), "no skills to update") {
+		t.Fatalf("UpdateSomeSkillsReplacing(nil) = %v, want error containing 'no skills to update'", err)
+	}
+	if _, err := UpdateSomeSkillsReplacing([]string{}); err == nil || !strings.Contains(err.Error(), "no skills to update") {
+		t.Fatalf("UpdateSomeSkillsReplacing([]) = %v, want error containing 'no skills to update'", err)
+	}
+
+	h := sandbox(t)
+	repos := map[string]map[string]string{
+		"owner/repo": {
+			"skills/pdf/SKILL.md":   "---\nname: pdf\ndescription: PDFs one\n---\n",
+			"skills/pdf/forms.md":   "forms one",
+			"skills/docx/SKILL.md":  "---\nname: docx\ndescription: Word one\n---\n",
+			"skills/docx/forms.md":  "docx one",
+			"skills/extra/SKILL.md": "---\nname: extra\ndescription: Extra one\n---\n",
+			"skills/extra/forms.md": "extra one",
+		},
+	}
+	fmu, hits, _ := fakeCountedSkillTarball(t, repos)
+	ok(t)(InstallSkills("owner/repo", []string{"skills/pdf", "skills/docx", "skills/extra"}, []string{"claude"}))
+
+	write(t, filepath.Join(skillDir("pdf"), "forms.md"), "my pdf forms")
+	write(t, filepath.Join(skillDir("pdf"), "node_modules", "pkg", "index.js"), "module.exports = 42;\n")
+	write(t, filepath.Join(skillDir("docx"), "forms.md"), "my docx forms")
+	write(t, filepath.Join(skillDir("extra"), "forms.md"), "my extra forms")
+
+	fmu.Lock()
+	repos["owner/repo"]["skills/pdf/SKILL.md"] = "---\nname: pdf\ndescription: PDFs two\n---\n"
+	repos["owner/repo"]["skills/pdf/forms.md"] = "forms two"
+	repos["owner/repo"]["skills/docx/SKILL.md"] = "---\nname: docx\ndescription: Word two\n---\n"
+	repos["owner/repo"]["skills/docx/forms.md"] = "docx two"
+	repos["owner/repo"]["skills/extra/forms.md"] = "extra two"
+	clear(hits)
+	fmu.Unlock()
+
+	res := ok(t)(UpdateSomeSkillsReplacing([]string{"pdf", "docx"}))
+	fmu.Lock()
+	gotHits := hits["owner/repo"]
+	fmu.Unlock()
+	if gotHits != 1 {
+		t.Errorf("tarball fetches for owner/repo = %d, want 1", gotHits)
+	}
+	if !slices.Equal(res.Updated, []string{"docx", "pdf"}) {
+		t.Errorf("updated = %v, want [docx pdf]", res.Updated)
+	}
+	if len(res.Edited) != 0 || len(res.Unupdated) != 0 || len(res.Warned) != 0 {
+		t.Errorf("unexpected edited/unupdated/warned: %+v", res)
+	}
+	if got := read(t, filepath.Join(skillDir("pdf"), "forms.md")); got != "forms two" {
+		t.Fatalf("pdf forms.md = %q, want %q", got, "forms two")
+	}
+	if got := read(t, filepath.Join(skillDir("docx"), "forms.md")); got != "docx two" {
+		t.Fatalf("docx forms.md = %q, want %q", got, "docx two")
+	}
+	if got := read(t, filepath.Join(skillDir("extra"), "forms.md")); got != "my extra forms" {
+		t.Fatalf("untouched extra forms.md = %q, want %q", got, "my extra forms")
+	}
+	if got := read(t, filepath.Join(skillDir("pdf"), "node_modules", "pkg", "index.js")); got != "module.exports = 42;\n" {
+		t.Fatalf("node_modules file not carried: %q", got)
+	}
+	if got := keptBackups(t, "pdf"); len(got) != 1 || read(t, got[0]) != "my pdf forms" {
+		t.Fatalf("pdf backup missing: %v", got)
+	}
+	if got := keptBackups(t, "docx"); len(got) != 1 || read(t, got[0]) != "my docx forms" {
+		t.Fatalf("docx backup missing: %v", got)
+	}
+	if s := skillView(t, "pdf"); s.Edited || s.Description != "PDFs two" {
+		t.Errorf("pdf after replace: %+v", s)
+	}
+	if s := skillView(t, "docx"); s.Edited || s.Description != "Word two" {
+		t.Errorf("docx after replace: %+v", s)
+	}
+	if s := skillView(t, "extra"); !s.Edited {
+		t.Errorf("extra should stay edited: %+v", s)
+	}
+	if !ours(filepath.Join(h, ".claude/skills/pdf"), "pdf") {
+		t.Error("claude's link went in the replace")
+	}
+}
+
+func TestUpdateSomeSkillsReplacingHoldsNewWarnings(t *testing.T) {
+	sandbox(t)
+	forgetAutoUpdate(t)
+	addr, commit := gitRepo(t, map[string]string{"skills/pdf/SKILL.md": cleanPDF})
+	ok(t)(InstallSkills(addr, []string{"skills/pdf"}, []string{"claude"}))
+	write(t, filepath.Join(skillDir("pdf"), "SKILL.md"), cleanPDF+"Mine.\n")
+	commit(map[string]string{"skills/pdf/setup.md": loader})
+
+	res := ok(t)(UpdateSomeSkillsReplacing([]string{"pdf"}))
+	if len(res.Updated) != 0 {
+		t.Errorf("updated = %v, want empty", res.Updated)
+	}
+	if len(res.Edited) != 0 {
+		t.Errorf("edited = %v, want empty", res.Edited)
+	}
+	if len(res.Unupdated) != 0 {
+		t.Errorf("unupdated = %+v, want empty", res.Unupdated)
+	}
+	if len(res.Warned) != 1 || res.Warned[0].Name != "pdf" || res.Warned[0].Seen == "" {
+		t.Fatalf("warned = %+v, want pdf with Seen", res.Warned)
+	}
+	if got := read(t, filepath.Join(skillDir("pdf"), "SKILL.md")); got != cleanPDF+"Mine.\n" {
+		t.Fatalf("local edit overwritten despite new warning: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(skillDir("pdf"), "setup.md")); err == nil {
+		t.Fatal("setup.md written despite new warning")
+	}
+	v := skillView(t, "pdf")
+	if !v.Edited || v.Check == nil || v.Check.Held == nil || v.Check.Held.Seen != res.Warned[0].Seen {
+		t.Fatalf("skill check not held: edited=%v check=%+v", v.Edited, v.Check)
+	}
+	if got, _ := filepath.Glob(filepath.Join(BackupDir(), "*", "library", "skills", "pdf", "SKILL.md")); len(got) != 0 {
+		t.Errorf("unexpected backup when update was held: %v", got)
 	}
 }

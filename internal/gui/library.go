@@ -1574,7 +1574,12 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		case "skills/update-all":
 			res, err = library.UpdateSkills()
 		case "skills/update-some":
-			res, err = library.UpdateSomeSkillsAdding(in.Names, in.New)
+			if in.Replace {
+				// Replacing edited skills never adds new skills from whole folders.
+				res, err = library.UpdateSomeSkillsReplacing(in.Names)
+			} else {
+				res, err = library.UpdateSomeSkillsAdding(in.Names, in.New)
+			}
 		case "skills/agents":
 			res, err = library.SkillAgents(in.Name, in.Agents)
 		case "skills/save":

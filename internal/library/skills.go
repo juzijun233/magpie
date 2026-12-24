@@ -2362,13 +2362,24 @@ func UpdateSkillSeen(name string, replace bool, seen string) (*Result, error) {
 // left too, said in Warned; the others are updated all the same.
 // A skill added since to a folder the user took whole is taken in
 // (takesAll), said in Installed.
-func UpdateSkills() (*Result, error) { return updateSkills(nil, lookInWhole) }
+func UpdateSkills() (*Result, error) { return updateSkills(nil, false, lookInWhole) }
 
 // UpdateSomeSkills is UpdateSkills for the skills named only: those a
 // check found GitHub to have changed. It adds nothing: a folder's new
 // skills come in with Update all, or by their IDs (UpdateSomeSkillsAdding).
 func UpdateSomeSkills(names []string) (*Result, error) {
 	return UpdateSomeSkillsAdding(names, nil)
+}
+
+// UpdateSomeSkillsReplacing is UpdateSomeSkills that replaces local edits
+// for the skills named, keeping each replaced version in the backups.
+// New skills from folders taken whole are not added, and updates with
+// new warnings of the skill check still wait in Warned.
+func UpdateSomeSkillsReplacing(names []string) (*Result, error) {
+	if len(names) == 0 {
+		return nil, fmt.Errorf("no skills to update")
+	}
+	return updateSkills(names, true, nil)
 }
 
 // UpdateSomeSkillsAdding is UpdateSomeSkills that also takes in, in the
@@ -2385,14 +2396,16 @@ func UpdateSomeSkillsAdding(names, newIDs []string) (*Result, error) {
 			return slices.DeleteFunc(newSkills(l), func(n NewSkill) bool { return !n.Auto || !slices.Contains(newIDs, n.ID) })
 		}
 	}
-	return updateSkills(names, take)
+	return updateSkills(names, false, take)
 }
 
 // updateSkills fetches again the skills named (every one, for nil) and
 // takes in, in the same change, the new skills take gives: lookInWhole
 // for an update of every skill, nothing (nil) for one of the skills
 // named only, as a sync's fetch of the skills it brought is (#9244).
-func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Result, error) {
+// When replace is true, local edits are replaced and kept in backups,
+// while updates with new warnings still wait in Warned.
+func updateSkills(names []string, replace bool, take func(*Library, *fetcher) []NewSkill) (*Result, error) {
 	mu.Lock()
 	l, err := load()
 	mu.Unlock()
@@ -2440,9 +2453,10 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 	// and the skills added since to a folder the user took whole
 	// (takesAll), fetched as the others are, before the change begins
 	var (
-		adds  *newAdds
-		taken []NewSkill
-		held  []HeldUpdate
+		adds        *newAdds
+		taken       []NewSkill
+		held        []HeldUpdate
+		editedNames []string
 	)
 	if take != nil {
 		taken = take(l, f)
@@ -2475,8 +2489,9 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 			if waits {
 				holdUpdate(up.held)
 			}
-			if s != nil {
+			if !replace && s != nil {
 				if edited, _ := l.editState(s, targets); edited {
+					editedNames = append(editedNames, up.name)
 					failed = append(failed, Problem{What: "skill:" + up.name, Error: editedError(s).Error()})
 					continue
 				}
@@ -2513,6 +2528,8 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 		}
 	}
 	sort.Strings(res.Updated)
+	sort.Strings(editedNames)
+	res.Edited = editedNames
 	res.Unupdated = failed
 	sort.Slice(held, func(i, j int) bool { return held[i].Name < held[j].Name })
 	res.Warned = held
