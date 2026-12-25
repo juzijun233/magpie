@@ -296,6 +296,9 @@ for (const engine of ENGINES) {
               ghSkill("plain-1", "gamma/plain", "skills", {
                 check: { status: "update", commit: "c9" },
               }),
+              ghSkill("broken-sk", "gamma/plain", "skills", {
+                check: { status: "current", commit: "c8" },
+              }),
               ghSkill("gone-sk", "gamma/plain", "skills", {
                 edited: true,
                 gone: true,
@@ -312,7 +315,7 @@ for (const engine of ENGINES) {
               posts,
               onSkillPost: ({ what }) => {
                 if (what === "update-all") {
-                  const edited = ["fav-a", "beta-1", "o1-0", "o2-0", "gone-sk"];
+                  const edited = ["fav-a", "beta-1", "o1-0", "o2-0"];
                   return {
                     result: {
                       updated: ["plain-1"],
@@ -321,6 +324,7 @@ for (const engine of ENGINES) {
                         ...edited.map((n) => ({ what: `skill:${n}`, error: "locally changed" })),
                         { what: "skill:broken-sk", error: LONG_ERR },
                       ],
+                      gone: ["gone-sk"],
                       changed: ["claude"],
                     },
                   };
@@ -348,6 +352,7 @@ for (const engine of ENGINES) {
           assert.equal((await batch.locator(".ehead b").textContent()).trim(), w("{n} skills changed here", { n: 4 }));
           const leadText = (await batch.locator(".lib-confirm").textContent()).trim();
           assert(leadText.includes(w("{n} up to date", { n: 1 })));
+          assert(leadText.includes(w("{name} was removed from its source", { name: "gone-sk" })), leadText);
           assert(leadText.includes(LONG_ERR), "long Round 1 error shown in lead");
           assert(leadText.includes(w("The others were updated where possible. Choose which local changes to replace with upstream versions. Your versions are kept in magpie's backups.")));
 
@@ -603,8 +608,8 @@ for (const engine of ENGINES) {
       assert.deepEqual(errors, []);
     });
 
-    // B4: Independent verification of isGone(s) filtering in both toolbar
-    // updatesInBatch (when check.status === "update") and Round 1 conflict list.
+    // B4: Independent verification of isGone(s) filtering in toolbar updatesInBatch
+    // (when check.status === "update") and realistic Result.Gone classification in Round 1.
     await t.test("gone skills with update status are excluded from toolbar Update {n} and Round 1 conflicts", async () => {
       const posts = [];
       const state = {
@@ -633,12 +638,12 @@ for (const engine of ENGINES) {
               };
             }
             if (what === "update-all") {
-              const edited = ["ed-ok", "gone-upd", "gone-ed-upd"];
               return {
                 result: {
                   updated: ["plain-ok"],
-                  edited,
-                  unupdated: edited.map((n) => ({ what: `skill:${n}`, error: "locally changed" })),
+                  edited: ["ed-ok"],
+                  unupdated: [{ what: "skill:ed-ok", error: "locally changed" }],
+                  gone: ["gone-upd", "gone-ed-upd"],
                   changed: ["claude"],
                 },
               };
@@ -664,13 +669,16 @@ for (const engine of ENGINES) {
       await press(page, batch.locator(".lib-batch-skip"));
       await batch.waitFor({ state: "detached" });
 
-      // Also verify Round 1 conflict filtering via ⋯ menu Update all when server reports gone skills
+      // Also verify ⋯ menu Update all with normal backend Result.Gone classification
       await press(page, page.locator("#view-library .row-head button.lib-barmore"));
       await page.locator(".row-menu .rm-item.lib-updallnow").click();
       await batch.waitFor();
       assert.deepEqual(posts[1], { what: "update-all", body: {} });
       assert.equal((await batch.locator(".ehead b").textContent()).trim(), "1 skill changed here");
       assert.equal((await batch.locator(".lib-batch-count").textContent()).trim(), "Selected 0 / 1");
+      const leadText = (await batch.locator(".lib-confirm").textContent()).trim();
+      assert(leadText.includes("1 up to date"), leadText);
+      assert(leadText.includes("2 skills were removed from their sources: gone-upd, gone-ed-upd"), leadText);
       assert.equal(await batch.locator("label.lib-batch-row", { has: page.locator(".name", { hasText: /^ed-ok$/ }) }).count(), 1);
       assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-upd" }).count(), 0);
       assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-ed-upd" }).count(), 0);
@@ -679,6 +687,70 @@ for (const engine of ENGINES) {
       await batch.waitFor({ state: "detached" });
       await page.locator("#modal").waitFor({ state: "hidden" });
       assert.equal(await page.locator("#modal").isHidden(), true);
+      await page.waitForFunction(
+        () => {
+          const s = document.querySelector("#status")?.textContent || "";
+          return s.includes("2 skills were removed from their sources: gone-upd, gone-ed-upd")
+            && s.includes("Kept 1 changed locally")
+            && s.includes("1 up to date");
+        },
+      );
+      assert.equal((await updBtn.textContent()).trim(), "Update 2");
+      assert.equal((await page.locator("#view-library .lib-skillshead button.lib-cleanup").textContent()).trim(), "Clean up 2");
+      assert.deepEqual(dialogs, []);
+      assert.deepEqual(errors, []);
+    });
+
+    // While the current backend clears Skill.Gone on upstream recovery (or reports
+    // still-removed skills in Result.Gone), the frontend still defensively filters
+    // isGone(s) (client.js:12655) if an inconsistent payload ever lists a gone skill in edited.
+    await t.test("defensive guard: stale gone skill returned in edited is excluded from conflict modal", async () => {
+      const posts = [];
+      const state = {
+        skills: [
+          ghSkill("plain-ok", "acme/gone", "skills", { check: { status: "update", commit: "c2" } }),
+          ghSkill("ed-ok", "acme/gone", "skills", { edited: true, check: { status: "update", commit: "c2" } }),
+          ghSkill("gone-upd", "acme/gone", "skills", { gone: true, check: { status: "update", commit: "c2" } }),
+          ghSkill("gone-ed-upd", "acme/gone", "skills", { edited: true, gone: true, check: { status: "update", commit: "c2" } }),
+        ],
+      };
+      const { ctx, page, errors, dialogs } = await openSkillsPage(browser, {
+        lang: "en",
+        width: 860,
+        serverOpts: {
+          state,
+          posts,
+          onSkillPost: ({ what }) => {
+            if (what === "update-all") {
+              const edited = ["ed-ok", "gone-upd", "gone-ed-upd"];
+              return {
+                result: {
+                  updated: ["plain-ok"],
+                  edited,
+                  unupdated: edited.map((n) => ({ what: `skill:${n}`, error: "locally changed" })),
+                  changed: ["claude"],
+                },
+              };
+            }
+            return { result: {} };
+          },
+        },
+      });
+      t.after(() => ctx.close());
+
+      await press(page, page.locator("#view-library .row-head button.lib-barmore"));
+      await page.locator(".row-menu .rm-item.lib-updallnow").click();
+      const batch = page.locator("#modal .lib-update-batch");
+      await batch.waitFor();
+      assert.deepEqual(posts, [{ what: "update-all", body: {} }]);
+      assert.equal((await batch.locator(".ehead b").textContent()).trim(), "1 skill changed here");
+      assert.equal((await batch.locator(".lib-batch-count").textContent()).trim(), "Selected 0 / 1");
+      assert.equal(await batch.locator("label.lib-batch-row", { has: page.locator(".name", { hasText: /^ed-ok$/ }) }).count(), 1);
+      assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-upd" }).count(), 0);
+      assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-ed-upd" }).count(), 0);
+
+      await press(page, batch.locator(".lib-batch-skip"));
+      await batch.waitFor({ state: "detached" });
       await page.waitForFunction(
         () => {
           const s = document.querySelector("#status")?.textContent || "";
@@ -719,9 +791,12 @@ for (const engine of ENGINES) {
           ...Array.from({ length: 4 }, (_, i) =>
             ghSkill(`r2-${i}`, "org/repo2", "skills", { edited: true, check: { status: "update" } }),
           ),
+          ghSkill("clean-b1", "clean/repo", "skills", { check: { status: "current" } }),
+          ghSkill("clean-b2", "clean/repo", "skills", { check: { status: "current" } }),
         ],
       };
-      const total = state.skills.length; // 12
+      const editedNames = state.skills.filter((s) => s.edited).map((s) => s.name);
+      const total = editedNames.length; // 12
       const { ctx, page, errors, dialogs } = await openSkillsPage(browser, {
         lang: "en",
         width: 860,
@@ -735,8 +810,8 @@ for (const engine of ENGINES) {
               return {
                 result: {
                   ...(r1Call === 2 ? { updated: ["clean-b1", "clean-b2"] } : {}),
-                  edited: state.skills.map((s) => s.name),
-                  unupdated: state.skills.map((s) => ({ what: `skill:${s.name}`, error: "locally changed" })),
+                  edited: editedNames,
+                  unupdated: editedNames.map((n) => ({ what: `skill:${n}`, error: "locally changed" })),
                 },
               };
             }
