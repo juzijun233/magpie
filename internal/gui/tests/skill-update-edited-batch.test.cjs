@@ -450,6 +450,12 @@ for (const engine of ENGINES) {
               };
             }
             if (what === "update-some" && body.new?.length === 1) {
+              state.newSkills = state.newSkills.filter((n) => n.id !== body.new[0]);
+              if (!state.skills.some((s) => s.name === "auto-1")) {
+                state.skills.push(ghSkill("auto-1", "alpha/one", "skills"));
+              }
+              const plain = state.skills.find((s) => s.name === "a-plain");
+              if (plain) delete plain.check;
               return {
                 result: {
                   updated: ["a-plain"],
@@ -497,6 +503,8 @@ for (const engine of ENGINES) {
       await press(page, batch.locator(".lib-batch-skip"));
       await batch.waitFor({ state: "detached" });
       assert.equal(posts.length, 2);
+      assert.equal(await page.locator("#view-library .row-head button.lib-updall", { hasText: "Update 2" }).count(), 1);
+      assert.equal(await page.locator("#view-library .lib-skill", { has: page.locator(".name > .nm", { hasText: /^auto-1$/ }) }).count(), 1);
       assert.deepEqual(dialogs, []);
       assert.deepEqual(errors, []);
     });
@@ -628,6 +636,8 @@ for (const engine of ENGINES) {
           posts,
           onSkillPost: ({ what }) => {
             if (what === "update-some") {
+              const p = state.skills.find((s) => s.name === "plain-ok");
+              if (p) delete p.check;
               return {
                 result: {
                   updated: ["plain-ok"],
@@ -643,7 +653,7 @@ for (const engine of ENGINES) {
                   updated: ["plain-ok"],
                   edited: ["ed-ok"],
                   unupdated: [{ what: "skill:ed-ok", error: "locally changed" }],
-                  gone: ["gone-upd", "gone-ed-upd"],
+                  gone: ["gone-ed-upd", "gone-upd"],
                   changed: ["claude"],
                 },
               };
@@ -668,17 +678,22 @@ for (const engine of ENGINES) {
       assert.equal(await batch.locator("label.lib-batch-row", { has: page.locator(".name", { hasText: /^ed-ok$/ }) }).count(), 1);
       await press(page, batch.locator(".lib-batch-skip"));
       await batch.waitFor({ state: "detached" });
+      assert.equal((await updBtn.textContent()).trim(), "Update 1", "clearing plain-ok check leaves only ed-ok in Update {n}");
+      assert.equal((await page.locator("#view-library .lib-skillshead button.lib-cleanup").textContent()).trim(), "Clean up 2");
 
-      // Also verify ⋯ menu Update all with normal backend Result.Gone classification
+      // Also verify ⋯ menu Update all remains available (fresh.length === 4 > 1, stale covers only ed-ok)
+      // and uses normal backend sorted Result.Gone classification
       await press(page, page.locator("#view-library .row-head button.lib-barmore"));
-      await page.locator(".row-menu .rm-item.lib-updallnow").click();
+      const updAllItem = page.locator(".row-menu .rm-item.lib-updallnow");
+      await updAllItem.waitFor();
+      await updAllItem.click();
       await batch.waitFor();
       assert.deepEqual(posts[1], { what: "update-all", body: {} });
       assert.equal((await batch.locator(".ehead b").textContent()).trim(), "1 skill changed here");
       assert.equal((await batch.locator(".lib-batch-count").textContent()).trim(), "Selected 0 / 1");
       const leadText = (await batch.locator(".lib-confirm").textContent()).trim();
       assert(leadText.includes("1 up to date"), leadText);
-      assert(leadText.includes("2 skills were removed from their sources: gone-upd, gone-ed-upd"), leadText);
+      assert(leadText.includes("2 skills were removed from their sources: gone-ed-upd, gone-upd"), leadText);
       assert.equal(await batch.locator("label.lib-batch-row", { has: page.locator(".name", { hasText: /^ed-ok$/ }) }).count(), 1);
       assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-upd" }).count(), 0);
       assert.equal(await batch.locator("label.lib-batch-row", { hasText: "gone-ed-upd" }).count(), 0);
@@ -690,12 +705,12 @@ for (const engine of ENGINES) {
       await page.waitForFunction(
         () => {
           const s = document.querySelector("#status")?.textContent || "";
-          return s.includes("2 skills were removed from their sources: gone-upd, gone-ed-upd")
+          return s.includes("2 skills were removed from their sources: gone-ed-upd, gone-upd")
             && s.includes("Kept 1 changed locally")
             && s.includes("1 up to date");
         },
       );
-      assert.equal((await updBtn.textContent()).trim(), "Update 2");
+      assert.equal((await updBtn.textContent()).trim(), "Update 1");
       assert.equal((await page.locator("#view-library .lib-skillshead button.lib-cleanup").textContent()).trim(), "Clean up 2");
       assert.deepEqual(dialogs, []);
       assert.deepEqual(errors, []);
@@ -809,9 +824,12 @@ for (const engine of ENGINES) {
               r1Call++;
               return {
                 result: {
-                  ...(r1Call === 2 ? { updated: ["clean-b1", "clean-b2"] } : {}),
+                  updated: r1Call === 1 ? ["clean-b1"] : ["clean-b1", "clean-b2"],
                   edited: editedNames,
-                  unupdated: editedNames.map((n) => ({ what: `skill:${n}`, error: "locally changed" })),
+                  unupdated: [
+                    ...editedNames.map((n) => ({ what: `skill:${n}`, error: "locally changed" })),
+                    ...(r1Call === 1 ? [{ what: "skill:clean-b2", error: "transient fetch error" }] : []),
+                  ],
                 },
               };
             }
@@ -1076,7 +1094,12 @@ for (const engine of ENGINES) {
       assert.equal(await page.locator("#modal").isHidden(), true, "second Esc hides #modal without discard dialog");
       assert.equal(posts.length, 1, "second Esc closes without submitting");
       await page.waitForFunction(
-        (n) => document.querySelector("#status")?.textContent.includes(`Kept ${n} changed locally`),
+        (n) => {
+          const s = document.querySelector("#status")?.textContent || "";
+          return s.includes(`Kept ${n} changed locally`)
+            && s.includes("1 up to date")
+            && s.includes("clean-b2 wasn't updated: transient fetch error");
+        },
         total,
       );
       assert(!(await page.locator("#status").textContent()).includes("2 up to date"));
@@ -1101,6 +1124,7 @@ for (const engine of ENGINES) {
         },
         total,
       );
+      assert(!(await page.locator("#status").textContent()).includes("transient fetch error"));
       assert.match((await page.locator("#status").getAttribute("class")) || "", /\bwarn\b/);
       assert.deepEqual(dialogs, []);
       assert.deepEqual(errors, []);
